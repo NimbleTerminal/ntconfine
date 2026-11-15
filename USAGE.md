@@ -194,27 +194,77 @@ func run(stageBin, workerBin, inputDir string) error {
 
 ---
 
+## Policy Options for Agent Workloads
+
+A worker that runs an agent, a build or a model usually needs more than a decoder does.
+Each of these is off by default, and [`SECURITY.md`](SECURITY.md) says exactly what each
+one grants and exposes (sections 3, 5 and 6).
+
+| Field | What it allows | Where |
+| --- | --- | --- |
+| `Policy.AllowTruncate` | Overwriting and truncating files under `WritePaths`. Without it the Linux stage refuses every open with `O_TRUNC`, which is how most programs write a file | Matters on Linux; no effect on macOS |
+| `Policy.ProxySocket` | Connecting to one Unix stream socket that the host listens on, and to nothing else. Put the allowlist and any credentials in the host process behind it | macOS; Linux 7.1 or later (Landlock ABI 9). Refused on older kernels |
+| `Policy.GPU` | GPU computation | Apple silicon; Linux with the NVIDIA driver |
+| `HelperConfig.Dir` | The worker's working directory. Required with `Policy.GPU`, and must be a directory the worker may read | Everywhere |
+
+```go
+pol := ntconfine.DefaultPolicy(workerBin, "/opt/models")
+pol.WritePaths = []string{scratch}
+pol.AllowTruncate = true
+pol.ProxySocket = "/run/myapp/egress.sock" // the host is already listening here
+pol.GPU = true
+
+if sup := ntconfine.Probe(); !sup.ProxySocket || !sup.GPU {
+	// StartHelper would return ErrUnavailable: a policy that cannot be
+	// enforced here is refused, never run with less.
+}
+helper, err := ntconfine.StartHelper(ntconfine.HelperConfig{
+	Policy:     pol,
+	WorkerPath: workerBin,
+	Dir:        scratch,
+})
+```
+
+Things to know before relying on them:
+
+- **A worker cannot make connections, name a socket or listen**, apart from the proxy
+  socket. Hand it any other connection as an inherited descriptor in
+  `HelperConfig.ExtraFiles`. It also cannot create a datagram socket pair.
+- **The proxy socket must not be under a `WritePaths` entry**, must exist before the worker
+  starts, and on Linux must not be recreated while a worker is running: the worker's access
+  belongs to the socket file that existed at start.
+- **`Policy.GPU` on Linux is wider than on macOS.** It implies `AllowTruncate`, and the
+  worker can listen on a Unix socket that a process outside the sandbox could connect to,
+  because the NVIDIA library needs to. It cannot connect out unless a proxy socket is also
+  set. You still list the CUDA library directory, `/etc/ld.so.cache`, `/usr/share/nvidia`
+  and the model in `ReadPaths`.
+- **`chmod`, `chown` and `kill` are refused on Linux**, so an installer or a process
+  manager run inside the box will fail there.
+
+---
+
 ## 4. Rust Stage Client (`rust/ntconfine-client`)
 
 Add `ntconfine-client` (`rust/ntconfine-client`, MIT-licensed, zero external
-crate dependencies) to your workspace and invoke `Process::start`:
+crate dependencies) to your workspace and call `start_stage`:
 
 ```rust
-use ntconfine_client::{Policy, Process, StageSpec};
+use ntconfine_client::{start_stage, Policy, StageSpec};
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let stage_bin = Path::new("/usr/local/bin/ntconfine-stage");
+    let stage_bin = "/usr/local/bin/ntconfine-stage";
     let worker_bin = "/usr/local/bin/my-rust-worker";
 
-    let policy = Policy::default_for_worker(worker_bin, &["/var/lib/myapp/inputs"]);
-    let spec = StageSpec::new(policy, worker_bin, vec!["--worker".to_string()]);
+    let mut policy = Policy::default_policy();
+    policy.read_paths.push("/var/lib/myapp/inputs".into());
+    policy.exec_paths.push(worker_bin.into());
+    let spec = StageSpec::new(worker_bin, vec!["--worker".to_string()], policy);
 
-    let mut proc = Process::start(stage_bin, &[], &spec)?;
-    proc.stream().write_all(b"ping\n")?;
+    let mut proc = start_stage(stage_bin, &spec)?;
+    proc.conn.write_all(b"ping\n")?;
 
-    let mut reader = BufReader::new(proc.stream().try_clone()?);
+    let mut reader = BufReader::new(proc.conn.try_clone()?);
     let mut line = String::new();
     reader.read_line(&mut line)?;
     println!("worker replied: {line}");
@@ -223,6 +273,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+The agent-workload options above are the fields `allow_truncate`, `proxy_socket` and `gpu`
+of `Policy`, and `start_stage_in(stage_bin, &spec, Some(dir))` sets the working directory:
+
+```rust
+policy.write_paths.push(scratch.clone());
+policy.allow_truncate = true;
+policy.proxy_socket = "/run/myapp/egress.sock".into();
+let proc = start_stage_in(stage_bin, &spec, Some(std::path::Path::new(&scratch)))?;
+```
+
+The Rust client has no `Probe`. Where a policy cannot be enforced the stage refuses to start
+the worker: the connection closes at once and `proc.stderr()` says why.
 
 Inside the Rust worker binary, wrap `fd 3` with `FromRawFd`:
 

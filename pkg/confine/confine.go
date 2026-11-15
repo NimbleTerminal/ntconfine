@@ -59,7 +59,7 @@ type Support struct {
 	Mechanism   Mechanism
 	LandlockABI int    // 3..10 on Linux when Available (capped at the highest ABI this package handles); 0 elsewhere
 	ProxySocket bool   // true when Policy.ProxySocket can be enforced here (Landlock ABI >= 9, or macOS)
-	GPU         bool   // true when Policy.GPU can be granted here (macOS only so far)
+	GPU         bool   // true when Policy.GPU can be granted here (macOS, or Linux with the NVIDIA device nodes present)
 	Deprecated  bool   // true on macOS: Apple deprecated sandbox-exec
 	Detail      string // human-readable summary of enforcement and caveats
 }
@@ -90,8 +90,9 @@ type Policy struct {
 	// The path must be clean and absolute, at most MaxProxySocketPathBytes
 	// long, and outside every WritePaths entry. The socket must exist when
 	// the worker starts. Enforcement needs Landlock ABI 9 (Linux 7.1) or
-	// macOS; see Support.ProxySocket. Where it cannot be enforced the
-	// worker does not start, unless AllowUnsandboxed is set.
+	// macOS; see Support.ProxySocket. Where a sandbox exists but cannot
+	// enforce this the worker does not start, whatever AllowUnsandboxed
+	// says. On Linux the worker also cannot name a socket or listen.
 	ProxySocket string `json:"proxy_socket,omitempty"`
 	// AllowTruncate lets the worker truncate the files it may write: open
 	// them with O_TRUNC, which is how nearly every program writes a file,
@@ -107,16 +108,24 @@ type Policy struct {
 	// GPU lets the worker use the machine's GPU for computation. It is off
 	// by default and, when on, grants the least that makes the GPU usable:
 	// on Apple silicon, opening the GPU device and reaching the system's
-	// shader compiler service. Nothing else opens up: no display or window
-	// server, no other device, no other system service.
+	// shader compiler service; on Linux, the NVIDIA driver's device nodes
+	// and what its library reads and writes while starting. Nothing else
+	// opens up: no display or window server, no other device, no other
+	// system service.
+	//
+	// On Linux it also implies AllowTruncate, and it lets the worker name
+	// a Unix socket and listen on it, because the NVIDIA library does. A
+	// process outside the sandbox can connect to such a socket. The worker
+	// itself can connect to nothing. SECURITY.md section 6 has the detail.
 	//
 	// A GPU driver is a large body of kernel code. Giving a worker the GPU
 	// lets it call into that code directly, so it widens what a subverted
 	// worker could attack. Turn it on for a worker that runs a model, not
 	// for one that only parses files.
 	//
-	// A worker using the GPU on macOS must start in a directory it may
-	// read; set HelperConfig.Dir. Enforcement is available where
+	// A worker using the GPU must start in a directory it may read; set
+	// HelperConfig.Dir. (macOS needs this; it is required everywhere so
+	// that a policy behaves the same on both.) Enforcement is available where
 	// Support.GPU says so; elsewhere the worker does not start.
 	GPU bool `json:"gpu,omitempty"`
 }
