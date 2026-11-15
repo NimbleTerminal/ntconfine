@@ -77,6 +77,7 @@ func commandWindows(cfg HelperConfig) (*exec.Cmd, Support, *confine.BoundedBuffe
 		return nil, Support{}, nil, ErrUnavailable
 	}
 	cmd := exec.Command(workerPath, cfg.WorkerArgs...)
+	cmd.Dir = cfg.Dir
 	var env []string
 	for _, k := range []string{"SystemRoot", "SYSTEMROOT", "WINDIR", "PATH"} {
 		if v := os.Getenv(k); v != "" {

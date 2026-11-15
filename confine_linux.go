@@ -439,6 +439,11 @@ func RunStagePolicy(pol Policy, workerPath string, workerArgs []string) error {
 	if cgoLinked() {
 		return ErrCgoStage
 	}
+	if pol.GPU {
+		// Not implemented: it needs the driver's device nodes with their
+		// ioctls, which have not been worked out or tested.
+		return fmt.Errorf("%w: GPU access for a confined worker is not implemented on Linux", ErrUnavailable)
+	}
 	resolvedWorker, err := VerifyBinary(workerPath)
 	if err != nil {
 		return err

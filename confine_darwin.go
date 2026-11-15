@@ -55,6 +55,7 @@ func Probe() Support {
 			Available:   true,
 			Mechanism:   MechanismSandboxExec,
 			ProxySocket: true,
+			GPU:         true,
 			Deprecated:  true,
 			Detail:      "macOS /usr/bin/sandbox-exec (deprecated by Apple; denies network, mach-lookup, /dev/tty, /Users, /private/etc, and unlisted paths)",
 		}
@@ -212,8 +213,25 @@ func HelperPolicy(pol Policy) string {
 		// directory is resolved; the socket itself is never followed.
 		w("(allow network-outbound (remote unix-socket (path-literal %s)))", q(resolveProxySocket(pol.ProxySocket)))
 	}
+	if pol.GPU {
+		// The GPU, and nothing around it. These two rules were found by
+		// removing everything else until Metal stopped working: the GPU
+		// device's user client, and the service that compiles shader source
+		// (which a worker needs only if it compiles shaders at run time).
+		// They follow (deny mach-lookup) above, which they must.
+		w("(allow iokit-open (iokit-user-client-class %s))", q(gpuUserClientClass))
+		w("(allow mach-lookup (global-name %s))", q(gpuShaderCompilerService))
+	}
 	return b.String()
 }
+
+// What a worker needs for GPU computation on Apple silicon. Verified on
+// macOS 27 by TestDarwinGPU: with either rule removed, Metal cannot create a
+// device or cannot compile a shader.
+const (
+	gpuUserClientClass       = "AGXDeviceUserClient"
+	gpuShaderCompilerService = "com.apple.MTLCompilerService"
+)
 
 // resolveProxySocket returns path with the symlinks in its directory
 // resolved (on macOS /tmp and /var are symlinks into /private), leaving the

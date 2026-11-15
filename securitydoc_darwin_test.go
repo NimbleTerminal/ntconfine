@@ -18,5 +18,7 @@ func renderMacOSProfile() *string {
 	base := HelperPolicy(pol)
 	pol.ProxySocket = "/opt/ntconfine-example/proxy.sock"
 	added := strings.TrimPrefix(HelperPolicy(pol), base)
-	return ptr("```scheme\n" + base + "```\n\nWith `Policy.ProxySocket` set to `/opt/ntconfine-example/proxy.sock`, exactly this is added after the last line:\n\n```scheme\n" + added + "```\n")
+	pol.ProxySocket, pol.GPU = "", true
+	gpu := strings.TrimPrefix(HelperPolicy(pol), base)
+	return ptr("```scheme\n" + base + "```\n\nWith `Policy.ProxySocket` set to `/opt/ntconfine-example/proxy.sock`, exactly this is added after the last line:\n\n```scheme\n" + added + "```\n\nWith `Policy.GPU` set, exactly this is added after the last line:\n\n```scheme\n" + gpu + "```\n")
 }

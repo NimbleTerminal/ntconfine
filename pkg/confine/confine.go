@@ -59,6 +59,7 @@ type Support struct {
 	Mechanism   Mechanism
 	LandlockABI int    // 3..10 on Linux when Available (capped at the highest ABI this package handles); 0 elsewhere
 	ProxySocket bool   // true when Policy.ProxySocket can be enforced here (Landlock ABI >= 9, or macOS)
+	GPU         bool   // true when Policy.GPU can be granted here (macOS only so far)
 	Deprecated  bool   // true on macOS: Apple deprecated sandbox-exec
 	Detail      string // human-readable summary of enforcement and caveats
 }
@@ -92,6 +93,21 @@ type Policy struct {
 	// macOS; see Support.ProxySocket. Where it cannot be enforced the
 	// worker does not start, unless AllowUnsandboxed is set.
 	ProxySocket string `json:"proxy_socket,omitempty"`
+	// GPU lets the worker use the machine's GPU for computation. It is off
+	// by default and, when on, grants the least that makes the GPU usable:
+	// on Apple silicon, opening the GPU device and reaching the system's
+	// shader compiler service. Nothing else opens up: no display or window
+	// server, no other device, no other system service.
+	//
+	// A GPU driver is a large body of kernel code. Giving a worker the GPU
+	// lets it call into that code directly, so it widens what a subverted
+	// worker could attack. Turn it on for a worker that runs a model, not
+	// for one that only parses files.
+	//
+	// A worker using the GPU on macOS must start in a directory it may
+	// read; set HelperConfig.Dir. Enforcement is available where
+	// Support.GPU says so; elsewhere the worker does not start.
+	GPU bool `json:"gpu,omitempty"`
 }
 
 // MaxProxySocketPathBytes is the longest Policy.ProxySocket path accepted. A

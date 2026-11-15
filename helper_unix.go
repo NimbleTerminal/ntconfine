@@ -6,6 +6,7 @@
 package ntconfine
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -73,6 +74,20 @@ func commandWithMode(cfg HelperConfig, ephemeral bool) (*exec.Cmd, Support, *con
 	if cfg.Policy.ProxySocket != "" && sup.Available && !sup.ProxySocket {
 		return nil, Support{}, nil, nil, fmt.Errorf("%w: this system cannot restrict a worker to one proxy socket (%s)", ErrUnavailable, sup.Detail)
 	}
+	// The same holds for the GPU: where it cannot be granted under the
+	// sandbox, the answer is not to run without the sandbox.
+	if cfg.Policy.GPU && sup.Available && !sup.GPU {
+		return nil, Support{}, nil, nil, fmt.Errorf("%w: this system cannot give a confined worker the GPU (%s)", ErrUnavailable, sup.Detail)
+	}
+	if cfg.Dir != "" {
+		if err := confine.ValidateCleanAbsPath(cfg.Dir); err != nil {
+			return nil, Support{}, nil, nil, err
+		}
+	} else if cfg.Policy.GPU {
+		// Without a readable working directory a process that touches the
+		// GPU dies at start-up with no message. Say why instead.
+		return nil, Support{}, nil, nil, errors.New("ntconfine: a policy that grants the GPU needs HelperConfig.Dir set to a directory the worker may read")
+	}
 	enforced := sup.Available
 	var (
 		cmd     *exec.Cmd
@@ -100,6 +115,7 @@ func commandWithMode(cfg HelperConfig, ephemeral bool) (*exec.Cmd, Support, *con
 	stderr := confine.NewBoundedBuffer(confine.MaxStderrBytes)
 	cmd.Stderr = stderr
 	cmd.Env = []string{}
+	cmd.Dir = cfg.Dir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.WaitDelay = helperWaitDelay
 	return cmd, sup, stderr, cleanup, nil

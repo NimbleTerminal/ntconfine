@@ -100,6 +100,10 @@ type HelperConfig struct {
 	StagePath  string     // stage binary on Linux; defaults to ResolveSibling(DefaultStageBinary)
 	StageArgs  []string   // optional prefix args before StageArg
 	ExtraFiles []*os.File // optional additional inherited descriptors (starting after fd 3 in StartHelper or at fd 3 in Command)
+	// Dir is the worker's working directory. Empty means the host's own,
+	// which the worker usually may not read. A worker whose policy grants
+	// the GPU must be given a directory it may read here.
+	Dir string
 }
 
 // Helper is a running worker subprocess supervised by the host.

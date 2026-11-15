@@ -241,6 +241,13 @@ With `Policy.ProxySocket` set to `/opt/ntconfine-example/proxy.sock`, exactly th
 ```scheme
 (allow network-outbound (remote unix-socket (path-literal "/opt/ntconfine-example/proxy.sock")))
 ```
+
+With `Policy.GPU` set, exactly this is added after the last line:
+
+```scheme
+(allow iokit-open (iokit-user-client-class "AGXDeviceUserClient"))
+(allow mach-lookup (global-name "com.apple.MTLCompilerService"))
+```
 <!-- END GENERATED:macos-profile -->
 
 ---
@@ -307,7 +314,72 @@ The exact rules are in the generated regions of sections 2, 3 and 4, rendered fr
 
 ---
 
-## 6. Descriptor, Environment & Lifecycle Hygiene
+## 6. GPU: an Opt-In for Workers That Run Models
+
+By default a worker cannot use the GPU. `Policy.GPU` grants it, for a worker that runs a
+model with a GPU runtime such as Metal.
+
+### What is granted, and how it was found
+
+The rules are in the generated profile of section 4. On Apple silicon there are two:
+
+| Rule | Why | Needed when |
+| --- | --- | --- |
+| Open the GPU device's IOKit user client | Without it Metal reports no device at all | Always |
+| Look up the system's shader compiler service | Without it, compiling shader source fails; a device, buffers and precompiled shaders still work | The worker compiles shaders at run time |
+
+They were found by starting from the closed profile, adding broad allowances until a Metal
+compute pass ran, then removing everything that could be removed without breaking it. Each
+of the two was confirmed necessary by taking it away. `TestDarwinGPU` runs a real compute
+pass in the sandbox with a shader compiled from source, and checks that with the GPU granted
+a worker still cannot look up other system services, read `/etc`, or open a TCP connection.
+
+A third requirement is not a sandbox rule: **the worker must start in a directory it may
+read.** A process that touches Metal reads its working directory at start-up and is killed
+without a message if it cannot. Set `HelperConfig.Dir`; a GPU policy without it is refused
+with an error that says so.
+
+### What it exposes
+
+- **The GPU driver.** It is a large body of kernel code, and a worker with the GPU calls
+  into it directly. A subverted worker gains that as an attack surface. This is the same
+  exposure every application with a window has, and browsers confine it to one dedicated
+  process for this reason. Grant it to a worker that runs a model; do not grant it to a
+  worker that only parses files.
+- **The shader compiler service.** The worker hands it shader source to compile. The service
+  runs as its own process under its own sandbox, outside this one.
+- **The machine's GPU time and memory.** Nothing here limits how much a worker uses, and on
+  macOS there is no address-space limit either (section 1). A worker can make the machine
+  slow for everything else.
+- **Not exposed:** the window server and the display, any other IOKit device, any other
+  system service, and the network.
+
+### Limits and what is not done
+
+- **Apple silicon only.** The device class named in the rule is Apple's own GPU. An Intel Mac
+  has different ones; there the grant gives the worker nothing and Metal finds no device.
+- **Linux is not implemented.** A policy that sets `GPU` is refused there, by the host and by
+  the stage. It needs the driver's device nodes with their device ioctls, the driver's
+  libraries, and the parts of `/sys` and `/proc` it reads to find devices. None of that has
+  been worked out or tested.
+- **The shader cache is not writable**, so a worker compiles its shaders again each time it
+  starts. This is once per process, not once per use: after a process has compiled a shader
+  and built its pipeline, running it again costs nothing extra. What is lost is the on-disk
+  cache that would let a new process skip the compile. Metal prints a warning about the
+  cache directory and continues.
+  - This is inferred from that warning. A second launch has not been timed, and how long a
+    real runtime's shaders take to compile has not been measured. It is expected to be small
+    next to loading a model.
+  - If it matters, the fix to try is a writable cache directory of the worker's own, not
+    the user's real one. Whether Metal can be pointed at one inside the sandbox is untested.
+- **Verified with a small compute pass, not with a model runtime.** A real engine may ask
+  for more: very large allocations, more threads, other frameworks. That has not been run.
+- `Support.GPU` reports whether the grant is available. Where it is not, the worker does not
+  start, whatever `AllowUnsandboxed` says.
+
+---
+
+## 7. Descriptor, Environment & Lifecycle Hygiene
 
 - **Atomic `CLOEXEC` creation:** Parent-child sockets and spec pipes use
   `SOCK_CLOEXEC` / `O_CLOEXEC` atomically on Linux and hold `syscall.ForkLock`
@@ -332,7 +404,7 @@ The exact rules are in the generated regions of sections 2, 3 and 4, rendered fr
 
 ---
 
-## 7. Invariant Checklist for Humans and Coding Agents
+## 8. Invariant Checklist for Humans and Coding Agents
 
 When modifying `ntconfine`, verify every item below:
 
