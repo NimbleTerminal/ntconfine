@@ -71,6 +71,38 @@ const (
 	accessFileMask = accessFileRW | accessExecute | accessIoctlDev
 )
 
+// The paths granted with Policy.GPU on Linux, kept here with the rights so
+// that SECURITY.md is rendered from them. What a worker needs for GPU computation with the NVIDIA driver. Found by
+// tracing a CUDA runtime loading and running a model, then confirmed by
+// running the same thing confined (ntbrainbox's live ds4 test).
+var (
+	// gpuDevicePatterns are the driver's device nodes: the control device,
+	// the unified-memory device, and one node per GPU.
+	gpuDevicePatterns = []string{"/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia[0-9]*"}
+	// gpuSelfWritePaths are entries of the worker's own process that the
+	// driver's library writes: its threads' names and its own
+	// out-of-memory score. A process can change both by other means. The
+	// first is a directory, since threads come and go, so the grant covers
+	// every per-thread file of the worker's own process, its memory
+	// included. All of it is the worker's own.
+	gpuSelfWritePaths = []string{"/proc/self/task", "/proc/self/oom_score_adj"}
+	// gpuReadPaths are what the driver's user-space library reads to find
+	// the device and lay out memory: the driver's own parameters, the
+	// process's own maps, and the machine's CPU, memory and NUMA layout.
+	gpuReadPaths = []string{
+		"/proc/driver/nvidia",
+		"/proc/self",
+		"/proc/devices",
+		"/proc/cpuinfo",
+		"/proc/sys/vm/mmap_min_addr",
+		"/sys/devices/system/cpu",
+		"/sys/devices/system/memory",
+		"/sys/devices/system/node",
+		"/sys/bus/pci/devices",
+		"/sys/kernel/mm/transparent_hugepage",
+	}
+)
+
 // Landlock ABI thresholds.
 const (
 	// minLandlockABI is the lowest Landlock ABI accepted (Linux 6.2). ABI 3

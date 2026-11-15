@@ -63,8 +63,9 @@ type sockFilter struct {
 	K    uint32
 }
 
-// unixSocketFilter is the block that replaces the flat denial of socket(2)
-// when a policy needs Unix sockets. It permits exactly
+// unixSocketFilter is the block that decides socket(2), in place of its flat
+// denial, when a policy needs Unix sockets, and that always decides
+// socketpair(2). It permits exactly
 // socket(AF_UNIX, <one of types>, any) and answers every other domain or
 // type with EPERM: no TCP, UDP, raw, netlink, packet or vsock socket can be
 // created. Which Unix socket may then be connected to is Landlock's job;
@@ -92,11 +93,10 @@ func withSocketFlags(typ uint32) []uint32 {
 	return []uint32{typ, typ | sockNonblock, typ | sockCloexec, typ | sockNonblock | sockCloexec}
 }
 
-// compileSeccompProgram builds the stage filter. unixSocketNR is noSyscall
-// for the default policy, in which socket(2) is one of calls and is denied
-// outright; otherwise it is the socket(2) number, calls must not contain it,
-// and only Unix sockets of the given types may be created.
-func compileSeccompProgram(calls []uintptr, cloneNR, clone3NR, openNR, openatNR, ioctlNR, tgkillNR, tkillNR, unixSocketNR uint32, unixSocketTypes []uint32, arch, selfPID, epermErrno, enosysErrno uint32) []sockFilter {
+// compileSeccompProgram builds the stage filter. socketBlocks are the
+// unixSocketFilter blocks that decide socket(2) and socketpair(2) by their
+// arguments; a call decided there must not also be in calls.
+func compileSeccompProgram(calls []uintptr, cloneNR, clone3NR, openNR, openatNR, ioctlNR, tgkillNR, tkillNR uint32, socketBlocks []sockFilter, arch, selfPID, epermErrno, enosysErrno uint32) []sockFilter {
 	eperm := seccompRetErrno | (epermErrno & 0xffff)
 	enosys := seccompRetErrno | (enosysErrno & 0xffff)
 	prog := []sockFilter{
@@ -119,9 +119,7 @@ func compileSeccompProgram(calls []uintptr, cloneNR, clone3NR, openNR, openatNR,
 			sockFilter{Code: bpfRET | bpfK, K: eperm},
 		)
 	}
-	if unixSocketNR != noSyscall {
-		prog = append(prog, unixSocketFilter(unixSocketNR, eperm, unixSocketTypes)...)
-	}
+	prog = append(prog, socketBlocks...)
 	// Block open(2) and openat(2) with O_TRUNC. Landlock ABI >= 3 (the minimum
 	// accepted) already enforces LANDLOCK_ACCESS_FS_TRUNCATE; this is kept as a
 	// second layer so open(path, O_RDONLY|O_TRUNC) never truncates a readable file.

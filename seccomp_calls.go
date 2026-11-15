@@ -65,7 +65,8 @@ var syscallAbsent = map[string][]string{
 // arch/x86/entry/syscalls/syscall_64.tbl and asm-generic/unistd.h.
 var syscallTable = map[string]map[string]uintptr{
 	"amd64": {
-		"open": 2, "ioctl": 16, "socket": 41, "clone": 56, "kill": 62,
+		"open": 2, "ioctl": 16, "socket": 41, "connect": 42, "bind": 49,
+		"listen": 50, "socketpair": 53, "clone": 56, "kill": 62,
 		"truncate": 76, "chmod": 90, "fchmod": 91, "chown": 92, "fchown": 93,
 		"lchown": 94, "ptrace": 101, "rt_sigqueueinfo": 129, "utime": 132,
 		"pivot_root": 155, "chroot": 161, "mount": 165, "umount2": 166,
@@ -91,7 +92,8 @@ var syscallTable = map[string]map[string]uintptr{
 		"fchmod": 52, "fchmodat": 53, "fchownat": 54, "fchown": 55,
 		"openat": 56, "utimensat": 88, "unshare": 97, "kexec_load": 104,
 		"init_module": 105, "ptrace": 117, "kill": 129, "tkill": 130,
-		"tgkill": 131, "rt_sigqueueinfo": 138, "socket": 198, "add_key": 217,
+		"tgkill": 131, "rt_sigqueueinfo": 138, "socket": 198, "socketpair": 199, "bind": 200,
+		"listen": 201, "connect": 203, "add_key": 217,
 		"request_key": 218, "keyctl": 219, "clone": 220,
 		"rt_tgsigqueueinfo": 240, "perf_event_open": 241, "setns": 268,
 		"process_vm_readv": 270, "process_vm_writev": 271, "kcmp": 272,
@@ -203,6 +205,40 @@ type filterOptions struct {
 	truncate bool
 }
 
+// gpuSocketDenied are refused, with EPERM, under a policy that allows the
+// GPU's sequenced-packet socket and names no proxy socket. The NVIDIA library
+// tries to connect one such socket to its optional process-sharing daemon and
+// carries on when that fails, so the worker has no need of connect, and a
+// sequenced-packet socket cannot send until it is connected. Refusing it
+// closes the way out on every kernel, including those where Landlock cannot
+// yet refuse a connection to a pathname socket.
+//
+// bind and listen cannot be refused the same way: the library binds an
+// abstract name ("cuda-uvmfd-...") and listens on it while starting, and
+// fails if either is refused (ntbrainbox's live ds4 test, 2026-11-15).
+//
+// With a proxy socket the worker has to connect, and Landlock decides where.
+var gpuSocketDenied = []string{"connect"}
+
+// socketServerDenied are refused, with EPERM, under every policy but one
+// that grants the GPU. A worker is given connections, by inheriting them or
+// through its proxy socket; it has no need to give a socket a name or to
+// accept connections of its own. Landlock stops it creating a socket file
+// but not binding an abstract name, which a process outside the sandbox
+// could then connect to. The GPU is the exception because the NVIDIA library
+// does exactly that while starting (see gpuSocketDenied).
+var socketServerDenied = []string{"bind", "listen"}
+
+// socketpairTypes are the kinds of Unix socket socketpair(2) may create:
+// stream and sequenced-packet, which are connected to each other for good.
+// A datagram pair is refused under every policy, because either end can
+// still address any datagram socket on the machine by path with sendto(2)
+// or connect(2), and before Landlock ABI 9 nothing else would stop that.
+// (A raw Unix socket is a datagram socket under another name.)
+func socketpairTypes() []uint32 {
+	return append(withSocketFlags(sockStream), withSocketFlags(sockSeqpacket)...)
+}
+
 // buildSeccompProgram builds the stage filter for goarch. By default
 // socket(2) is denied outright and so is every open with O_TRUNC.
 func buildSeccompProgram(goarch string, arch, selfPID uint32, opt filterOptions) ([]sockFilter, error) {
@@ -210,7 +246,19 @@ func buildSeccompProgram(goarch string, arch, selfPID uint32, opt filterOptions)
 	if err != nil {
 		return nil, err
 	}
-	unixSocketNR := uint32(noSyscall)
+	const eperm = seccompRetErrno | linuxEPERM
+	need := func(name string) (uintptr, error) {
+		nr, ok, err := syscallNR(goarch, name)
+		if err != nil || !ok {
+			return 0, fmt.Errorf("ntconfine: %s syscall number unavailable for %s: %v", name, goarch, err)
+		}
+		return nr, nil
+	}
+	nr, err := need("socketpair")
+	if err != nil {
+		return nil, err
+	}
+	socketBlocks := unixSocketFilter(uint32(nr), eperm, socketpairTypes())
 	var unixTypes []uint32
 	if opt.unixStream {
 		unixTypes = append(unixTypes, withSocketFlags(sockStream)...)
@@ -219,12 +267,25 @@ func buildSeccompProgram(goarch string, arch, selfPID uint32, opt filterOptions)
 		unixTypes = append(unixTypes, withSocketFlags(sockSeqpacket)...)
 	}
 	if len(unixTypes) > 0 {
-		nr, ok, err := syscallNR(goarch, "socket")
-		if err != nil || !ok {
-			return nil, fmt.Errorf("ntconfine: socket syscall number unavailable for %s: %v", goarch, err)
+		nr, err := need("socket")
+		if err != nil {
+			return nil, err
 		}
 		denied = slices.DeleteFunc(denied, func(d uintptr) bool { return d == nr })
-		unixSocketNR = uint32(nr)
+		socketBlocks = append(socketBlocks, unixSocketFilter(uint32(nr), eperm, unixTypes)...)
+	}
+	var more []string
+	if !opt.unixSeqpacket {
+		more = append(more, socketServerDenied...)
+	} else if !opt.unixStream {
+		more = append(more, gpuSocketDenied...)
+	}
+	for _, name := range more {
+		nr, err := need(name)
+		if err != nil {
+			return nil, err
+		}
+		denied = append(denied, nr)
 	}
 	f, err := argFilteredSyscalls(goarch)
 	if err != nil {
@@ -237,5 +298,5 @@ func buildSeccompProgram(goarch string, arch, selfPID uint32, opt filterOptions)
 		f.open, f.openat = noSyscall, noSyscall
 	}
 	return compileSeccompProgram(denied, f.clone, f.clone3, f.open, f.openat, f.ioctl, f.tgkill, f.tkill,
-		unixSocketNR, unixTypes, arch, selfPID, linuxEPERM, linuxENOSYS), nil
+		socketBlocks, arch, selfPID, linuxEPERM, linuxENOSYS), nil
 }

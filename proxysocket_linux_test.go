@@ -46,6 +46,33 @@ func platformSocketEscapes(abstract string) map[string]error {
 		}
 		out[name] = err
 	}
+	// A datagram pair, either end of which could address any datagram
+	// socket on the machine by path. A raw Unix socket is the same thing.
+	for name, typ := range map[string]int{"socketpair_dgram": syscall.SOCK_DGRAM, "socketpair_raw": syscall.SOCK_RAW} {
+		fds, err := syscall.Socketpair(syscall.AF_UNIX, typ, 0)
+		if err == nil {
+			_ = syscall.Close(fds[0])
+			_ = syscall.Close(fds[1])
+		}
+		out[name] = err
+	}
+	// A socket of its own that a process outside could connect to: bound
+	// to an abstract name, which needs no socket file, or left for listen
+	// to name. A connected stream pair is tried too, since no policy stops
+	// the worker making one.
+	out["bind_abstract"], out["listen"] = func() (error, error) {
+		fd, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+		if err != nil {
+			fds, perr := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+			if perr != nil {
+				return err, err // no socket of any kind: blocked
+			}
+			defer func() { _ = syscall.Close(fds[1]) }()
+			fd = fds[0]
+		}
+		defer func() { _ = syscall.Close(fd) }()
+		return syscall.Bind(fd, &syscall.SockaddrUnix{Name: abstract + "-mine"}), syscall.Listen(fd, 1)
+	}()
 	// The host's abstract socket. Only a refusal by the kernel counts as
 	// blocked: any other outcome, including "nobody is listening", is
 	// reported as an escape so that a broken fixture cannot pass the test.

@@ -24,7 +24,7 @@ untrusted queries).
 | Memory corruption, parser bugs, or logic flaws inside the worker or its native libraries (`libmpv`, `ffmpeg`, PDFium, image/font decoders) | Running **untrusted or adversarial binaries** (`Policy.ExecPaths` must contain trusted local executables) |
 | Arbitrary file reads (`$HOME`, `~/.ssh`, `/etc`, credential stores) or directory enumeration outside `Policy.ReadPaths` / `Policy.ExecPaths` | **Kernel exploits** (the worker shares the host OS kernel) |
 | File creation, modification, truncation, chmod/chown/xattr/chattr on readable files (unless under `Policy.WritePaths`) | **Speculative execution / CPU side channels** across processes on the same core |
-| Outbound or inbound network connections (`socket`, TCP/UDP, Unix domain sockets), except the one host-owned socket a policy may name in `Policy.ProxySocket` (section 5) | **Hard kernel RSS/VM enforcement on macOS** (Darwin ignores `setrlimit(RLIMIT_AS)`; macOS hosts must enforce per-request deadlines and payload caps in their IPC protocol) |
+| Outbound or inbound network connections (`socket`, TCP/UDP, Unix domain sockets), except the one host-owned socket a policy may name in `Policy.ProxySocket` (section 5) and, with `Policy.GPU` on Linux, inbound connections to a socket the worker listens on (section 6) | **Hard kernel RSS/VM enforcement on macOS** (Darwin ignores `setrlimit(RLIMIT_AS)`; macOS hosts must enforce per-request deadlines and payload caps in their IPC protocol) |
 | Terminal escape injection via `/dev/tty` or raw worker `stderr` | |
 | Cross-process signaling (`kill`, `tgkill`, `pidfd_send_signal`) or host FD/memory theft (`pidfd_getfd`, `process_vm_readv`, `ptrace`) | |
 
@@ -127,10 +127,13 @@ threads before loading any worker libraries or executing worker code.
 | `Policy.ExecPaths` and the worker binary | `LANDLOCK_ACCESS_FS_EXECUTE`, `LANDLOCK_ACCESS_FS_READ_FILE`, `LANDLOCK_ACCESS_FS_READ_DIR` |
 | `/dev/null` | `LANDLOCK_ACCESS_FS_WRITE_FILE`, `LANDLOCK_ACCESS_FS_READ_FILE`, `LANDLOCK_ACCESS_FS_TRUNCATE` |
 | the `Policy.ProxySocket` socket file | `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` |
+| with `Policy.GPU`, the NVIDIA device nodes present: `/dev/nvidiactl`, `/dev/nvidia-uvm`, `/dev/nvidia[0-9]*` | `LANDLOCK_ACCESS_FS_WRITE_FILE`, `LANDLOCK_ACCESS_FS_READ_FILE`, `LANDLOCK_ACCESS_FS_IOCTL_DEV` |
+| with `Policy.GPU`: `/proc/driver/nvidia`, `/proc/self`, `/proc/devices`, `/proc/cpuinfo`, `/proc/sys/vm/mmap_min_addr`, `/sys/devices/system/cpu`, `/sys/devices/system/memory`, `/sys/devices/system/node`, `/sys/bus/pci/devices`, `/sys/kernel/mm/transparent_hugepage` | `LANDLOCK_ACCESS_FS_READ_FILE`, `LANDLOCK_ACCESS_FS_READ_DIR` |
+| with `Policy.GPU`, of the worker's own process: `/proc/self/task`, `/proc/self/oom_score_adj` | `LANDLOCK_ACCESS_FS_WRITE_FILE`, `LANDLOCK_ACCESS_FS_READ_FILE`, `LANDLOCK_ACCESS_FS_READ_DIR`, `LANDLOCK_ACCESS_FS_TRUNCATE` |
 
 `Policy.ProxySocket` needs Landlock ABI 9 (Linux 7.1), the first that mediates connecting to a pathname Unix socket. On an older kernel a policy that sets it is refused.
 
-A path that is a file rather than a directory receives only the rights above that are also in: `LANDLOCK_ACCESS_FS_EXECUTE`, `LANDLOCK_ACCESS_FS_WRITE_FILE`, `LANDLOCK_ACCESS_FS_READ_FILE`, `LANDLOCK_ACCESS_FS_TRUNCATE`, `LANDLOCK_ACCESS_FS_IOCTL_DEV`.
+A path that is a file rather than a directory receives only the rights above that are also in: `LANDLOCK_ACCESS_FS_EXECUTE`, `LANDLOCK_ACCESS_FS_WRITE_FILE`, `LANDLOCK_ACCESS_FS_READ_FILE`, `LANDLOCK_ACCESS_FS_TRUNCATE`, `LANDLOCK_ACCESS_FS_IOCTL_DEV`. The proxy socket's right is the exception: it is given to the socket file itself.
 
 Every filesystem right the kernel's ABI supports is handled, so anything not granted above is denied:
 
@@ -157,11 +160,14 @@ Network and IPC rights are handled with no allow rules, so they are denied outri
 - **Architectures:** `amd64` (`AUDIT_ARCH` `0xc000003e`), `arm64` (`AUDIT_ARCH` `0xc00000b7`). A syscall from any other architecture, or with a number at or above `0x40000000` (the x32 ABI), kills the process.
 - **`clone3`** returns `ENOSYS`, so `glibc` falls back to `clone`, whose flags can be inspected.
 - **`clone`** returns `EPERM` if any namespace flag in `0x7e020080` (`CLONE_NEW*`) is set; ordinary thread and process creation is allowed.
-- **`open`** and **`openat`** return `EPERM` if `O_TRUNC` (`0x200`) is set, unless the policy sets `Policy.AllowTruncate`. Then they and `truncate` are not filtered, and Landlock's truncate right decides per file.
+- **`open`** and **`openat`** return `EPERM` if `O_TRUNC` (`0x200`) is set, unless the policy sets `Policy.AllowTruncate` or `Policy.GPU` (the NVIDIA library opens files of its own process that way). Then they and `truncate` are not filtered, and Landlock's truncate right decides per file.
 - **`ioctl`** returns `EPERM` for these request codes: `FS_IOC_SETFLAGS` (`0x40086602`), `FS_IOC32_SETFLAGS` (`0x40046602`), `FS_IOC_FSSETXATTR` (`0x401c5820`), `TIOCSTI` (`0x5412`).
 - **`tgkill`** and **`tkill`** return `EPERM` unless their first argument is the worker's own PID.
 - **`socket`** is denied outright (below) unless the policy sets `Policy.ProxySocket`. Then it is allowed only for domain `AF_UNIX` (`1`) with type `SOCK_STREAM` (`1`), alone or with `SOCK_NONBLOCK` (`0x800`) and `SOCK_CLOEXEC` (`0x80000`); any other domain, type or flag returns `EPERM`.
 - **`socket`** with `Policy.GPU`: also allowed for `AF_UNIX` with type `SOCK_SEQPACKET` (`5`) and the same two flags. The NVIDIA library creates one such socket while starting and fails if it cannot.
+- **`socketpair`** is allowed only for `AF_UNIX` with type `SOCK_STREAM` or `SOCK_SEQPACKET` and the same two flags, under every policy. Anything else returns `EPERM`, datagram pairs included: either end of one could address any datagram socket on the machine by path.
+- **`bind`** and **`listen`** return `EPERM` under every policy except one that sets `Policy.GPU`, so a worker cannot give a socket a name or start listening on one. The NVIDIA library names a socket of its own and listens on it while starting, and fails if it cannot.
+- **`connect`** with `Policy.GPU` and no `Policy.ProxySocket`: returns `EPERM`, so the socket that policy allows cannot be connected to anything, on any kernel.
 - **Denied with `EPERM`:**
   - **Network and IPC:** `socket`, `openat2`.
   - **Cross-process signals and FD/memory inspection:** `kill`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `pidfd_send_signal`, `pidfd_open`, `pidfd_getfd`, `process_vm_readv`, `process_vm_writev`, `process_madvise`, `ptrace`, `kcmp`.
@@ -269,7 +275,9 @@ key and cannot name a destination the host does not forward.
 - Every other Unix socket, by path or by abstract name.
 - Creating any socket that is not a Unix stream socket: no TCP, UDP, raw, netlink, packet
   or vsock socket exists for the worker to use.
-- Listening, and binding a socket file of its own.
+- Listening, and giving a socket a name of its own, whether a socket file or (Linux) an
+  abstract name.
+- Creating a datagram socket by any route, a connected pair included.
 - `io_uring`, namespaces and everything else in sections 3 and 4, unchanged.
 
 ### How it is enforced
@@ -279,7 +287,7 @@ The exact rules are in the generated regions of sections 2, 3 and 4, rendered fr
 | | Rule | Verified by |
 | --- | --- | --- |
 | **macOS** | One `network-outbound` rule naming the socket, placed after the blanket network deny (section 4). The directory's symlinks are resolved; the profile names the real path. | `TestProxySocketIsTheOnlyWayOut`, `TestDarwinProxySocketIsTheOnlyWayOut`: a confined process reaches its proxy socket and fails to reach a second Unix socket, loopback TCP, UDP, or to listen. |
-| **Linux** | Seccomp replaces the flat denial of `socket` with a block that allows only Unix stream sockets, and Landlock grants the right to resolve a Unix socket on that one file (section 3). The abstract-socket scope stays on. | The seccomp block is checked in the BPF simulator for both architectures, including that it changes the verdict for `socket` and for nothing else. **The Landlock rule and the end-to-end behaviour have not yet been run on a Linux kernel.** `TestProxySocketIsTheOnlyWayOut` exercises them; it must pass under `task test-sandbox-linux` on a kernel new enough to enforce the rule before this is relied on. |
+| **Linux** | Seccomp replaces the flat denial of `socket` with a block that allows only Unix stream sockets, and refuses naming a socket and listening. Landlock grants the right to resolve a Unix socket on that one file (section 3). The abstract-socket scope stays on. | `TestProxySocketIsTheOnlyWayOut` on real kernels: Linux 7.1.0 (Landlock ABI 9) and 7.3.4 (ABI 10), aarch64, Ubuntu mainline builds in a KVM guest, as an unprivileged user (2026-11-15). The worker reaches its proxy socket and fails to reach a second Unix socket, the host's abstract socket, TCP, UDP, any other socket family, or to bind or listen. On Linux 7.0 (ABI 8) the same test confirms the policy is refused. The seccomp block is also checked in the BPF simulator for both architectures. **Not run on x86-64**, and not through `task test-sandbox-linux` itself, which needs a Docker host with such a kernel. |
 
 ### Requirements and refusals
 
@@ -287,14 +295,23 @@ The exact rules are in the generated regions of sections 2, 3 and 4, rendered fr
   nothing in Landlock or seccomp can tell one Unix socket path from another: allowing Unix
   sockets would expose D-Bus, a Docker socket, and every other socket the user can reach.
   `Support.ProxySocket` reports whether the rule can be enforced.
-- **Where it cannot be enforced the worker does not start**, with `ErrUnavailable`. This
-  holds even with `AllowUnsandboxed`: a sandbox that exists but cannot pin the socket is not
-  a reason to run with a wider rule, or with none.
+- **Where a sandbox exists but cannot enforce it the worker does not start**, with
+  `ErrUnavailable`. This holds even with `AllowUnsandboxed`: a sandbox that exists but
+  cannot pin the socket is not a reason to run with a wider rule, or with none. (Where
+  there is no sandbox at all, `AllowUnsandboxed` means what it always means: the worker
+  runs unconfined, with the whole network.)
 - The path must be clean, absolute, short enough for a socket address (see *Enforced limits*
   in section 2), and **outside every `WritePaths` entry**, or the worker could replace the
   socket with its own.
 - The socket must exist when the worker starts. On Linux a missing socket is an error at
   stage time, not a silently skipped rule.
+- On Linux the rule belongs to the socket file that exists at that moment. If the host
+  removes the socket and creates it again, a running worker can no longer reach it: the
+  failure is closed, and the worker has to be restarted.
+- The check that the socket is outside `WritePaths` compares the paths as written, without
+  resolving symbolic links, so give both in their resolved form. On Linux a worker that
+  could replace the socket file would only lose its own access, for the reason above. On
+  macOS the rule names a path, and what a worker could do there has not been tested.
 - An older `ntconfine-stage` that does not know the field ignores it, and the worker gets
   no network: the failure is closed.
 
@@ -339,42 +356,54 @@ a worker still cannot look up other system services, read `/etc`, or open a TCP 
 A third requirement is not a sandbox rule: **the worker must start in a directory it may
 read.** A process that touches Metal reads its working directory at start-up and is killed
 without a message if it cannot. Set `HelperConfig.Dir`; a GPU policy without it is refused
-with an error that says so.
+with an error that says so. The refusal applies on Linux too, where it has not been shown
+to be needed, so that one policy behaves the same on both.
 
 ### Linux with the NVIDIA driver
 
 Found by tracing a CUDA runtime loading and running a model, then running the same thing
-confined and removing each refusal that stopped it. With `Policy.GPU` the worker gets:
+confined and removing each refusal that stopped it. The exact paths, rights and syscall
+rules are in the generated regions of section 3; this table gives the reasons. With
+`Policy.GPU` the worker gets:
 
 | Grant | Why |
 | --- | --- |
-| Open `/dev/nvidiactl`, `/dev/nvidia-uvm` and each `/dev/nvidia<N>` read-write, with their device ioctls | These are the driver. Everything the GPU does is an ioctl on them |
-| Read `/proc/driver/nvidia`, `/proc/self`, `/proc/devices`, `/proc/cpuinfo`, `/proc/sys/vm/mmap_min_addr`, and under `/sys`: `devices/system/{cpu,memory,node}`, `bus/pci/devices`, `kernel/mm/transparent_hugepage` | The driver's library reads them to find the device and lay out memory |
-| Write `/proc/self/task` and `/proc/self/oom_score_adj` | The library names its threads and sets its own out-of-memory score, and fails if it cannot. A process can do both by other means |
-| `truncate(2)` and `O_TRUNC` left to Landlock, as with `Policy.AllowTruncate` | The library opens those `/proc` files with `O_TRUNC` |
-| `socket(AF_UNIX, SOCK_SEQPACKET)` | The library creates one while starting, to look for NVIDIA's optional process-sharing daemon. It was tested with five different errors injected into that call and every one made start-up fail, so the call has to succeed. The daemon need not exist |
+| Open the driver's device nodes read-write, with their device ioctls | These are the driver. Everything the GPU does is an ioctl on them. The display node and the driver's other nodes are not granted |
+| Read some of `/proc` and `/sys` | The driver's library reads them to find the device and lay out memory: the driver's parameters, the worker's own process entry, and the machine's CPU, memory, NUMA and PCI layout |
+| Write two entries of the worker's own process in `/proc` | The library names its threads and sets its own out-of-memory score, and fails if it cannot. The thread entry is a directory, so this covers every per-thread file of the worker's own process, its own memory included. A process can do all of that to itself by other means |
+| Truncation left to Landlock, exactly as `Policy.AllowTruncate` does, for every path the worker may write | The library opens those `/proc` files with `O_TRUNC` |
+| One kind of socket, a Unix sequenced-packet socket, which the worker can name and listen on but not connect (the exact rule is in section 3) | The library creates one while starting, to look for NVIDIA's optional process-sharing daemon, and a second that it binds to an abstract name of its own and listens on. Creating, binding and listening were each refused in turn and each refusal made start-up fail. Refusing the connection attempt does not: the daemon need not exist, and the library carries on |
 
 The caller still lists what is specific to the installation in `ReadPaths`: the CUDA
 library directory, `/etc/ld.so.cache`, `/usr/share/nvidia`, the runtime's own library and
 the model.
 
 **The socket grant is the one to weigh.** Every other socket domain and type stays refused
-by seccomp, and abstract Unix sockets are refused by Landlock's scoping. What the worker can
-then connect to depends on the kernel:
+by seccomp.
 
-- **Linux 7.1 and later** (Landlock ABI 9): nothing. Connecting to a pathname socket needs a
-  Landlock grant, and none is given.
-- **Older kernels**: any sequenced-packet Unix socket with a path, that the user's file
-  permissions allow. Landlock cannot refuse it there. Such sockets are uncommon (the usual
-  desktop and daemon sockets are stream sockets, which stay refused), but a machine that has
-  one a worker should not reach is exposed. The grant is not refused on older kernels the
-  way a proxy socket is, because the GPU would then be unusable on every current
-  distribution kernel; this is a trade made for usability and it can be made strict.
+- **Out: nothing, on any kernel.** A sequenced-packet socket carries nothing until it is
+  connected, and with the GPU granted and no proxy socket the worker's attempts to connect
+  are refused outright. This does not depend on Landlock, so it holds on kernels too old to
+  refuse a connection to a socket path. With a proxy socket as well, connecting is allowed
+  and Landlock pins it to that one socket, which needs the kernel a proxy socket needs.
+  A datagram pair, whose ends could address a socket by path without connecting, cannot be
+  created under any policy.
+- **In: a process outside the sandbox can connect to a socket the worker listens on.** The
+  library must be able to bind an abstract name and listen, so the worker can too, under any
+  name it likes. Nothing reaches such a socket unless a process outside chooses to connect
+  to it, and workers in other sandboxes cannot (Landlock's abstract-socket scope, where the
+  kernel has it). Two things follow. A worker could take an abstract name that some other
+  program on the machine expects to find a service at. And whatever connects can exchange
+  data, and file descriptors, with the worker. This is not closed; the filter cannot see
+  which name is bound.
 
 Verified on Linux 7.0 (aarch64, NVIDIA GB10, Landlock ABI 8) by ntbrainbox's
 `TestLiveConfinedDS4`: an 87 GB model loaded and ran a turn with tool calls inside the
-sandbox, in about the time it takes outside it (25 s to load, 39 s for the turn). The seccomp part is also checked in a simulator
-for both architectures (`TestGPUFilterAllowsOnlyUnixSeqpacketSockets`). Non-fatal refusals
+sandbox, in about the time it takes outside it (25 s to load, 39 s for the turn), with the
+connection refusal in place. On the same machine `TestLinuxGPUSocketCannotConnect` shows a
+worker with the GPU granted failing to connect to a socket the host listens on. The seccomp
+part is also checked in a simulator for both architectures
+(`TestGPUFilterAllowsOnlyUnixSeqpacketSockets`, `TestGPUFilterRefusesConnect`). Non-fatal refusals
 seen in the trace and left refused: a NUMA node file under one PCI device, `/etc/localtime`,
 and removing and recreating nodes under `/dev/char`.
 
@@ -390,6 +419,8 @@ and removing and recreating nodes under `/dev/char`.
 - **The machine's GPU time and memory.** Nothing here limits how much a worker uses, and on
   macOS there is no address-space limit either (section 1). A worker can make the machine
   slow for everything else.
+- **On Linux, a listening socket** that a process outside the sandbox can connect to. See
+  "The socket grant is the one to weigh" above.
 - **Not exposed:** the window server and the display, any other IOKit device, any other
   system service, and the network.
 
@@ -416,8 +447,9 @@ and removing and recreating nodes under `/dev/char`.
 - **On macOS, verified with a small compute pass, not with a model runtime.** A real engine
   may ask for more: very large allocations, more threads, other frameworks. That has not
   been run.
-- `Support.GPU` reports whether the grant is available. Where it is not, the worker does not
-  start, whatever `AllowUnsandboxed` says.
+- `Support.GPU` reports whether the grant is available. Where a sandbox exists but cannot
+  grant it, the worker does not start, whatever `AllowUnsandboxed` says. (Where there is no
+  sandbox at all, `AllowUnsandboxed` means what it always means.)
 
 ---
 

@@ -305,6 +305,69 @@ func TestGPUFilterAllowsOnlyUnixSeqpacketSockets(t *testing.T) {
 	}
 }
 
+// Who may connect, name a socket and listen, under each kind of policy. Only
+// a GPU policy may name a socket and listen, because the NVIDIA library has
+// to; only a GPU policy without a proxy socket is refused connect.
+func TestFilterSocketUseByPolicy(t *testing.T) {
+	const allow, eperm = uint32(seccompRetAllow), uint32(seccompRetErrno | linuxEPERM)
+	for goarch, audit := range seccompArches {
+		for _, c := range []struct {
+			name                  string
+			opt                   filterOptions
+			connect, bind, listen uint32
+		}{
+			{"default", filterOptions{}, allow, eperm, eperm},
+			{"truncate", filterOptions{truncate: true}, allow, eperm, eperm},
+			{"proxy socket", filterOptions{unixStream: true}, allow, eperm, eperm},
+			{"gpu", filterOptions{unixSeqpacket: true, truncate: true}, eperm, allow, allow},
+			{"gpu and proxy socket", filterOptions{unixStream: true, unixSeqpacket: true, truncate: true}, allow, allow, allow},
+		} {
+			prog, err := buildSeccompProgram(goarch, audit, 4242, c.opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for name, want := range map[string]uint32{"connect": c.connect, "bind": c.bind, "listen": c.listen} {
+				nr, _, _ := syscallNR(goarch, name)
+				if got := evalSeccompBPF(t, prog, uint32(nr), audit, 3, 0, 0, 0); got != want {
+					t.Errorf("%s, %s policy: %s = %#x, want %#x", goarch, c.name, name, got, want)
+				}
+			}
+		}
+	}
+}
+
+// socketpair makes connected stream and sequenced-packet pairs and nothing
+// else, whatever the policy: no datagram pair, whose ends could address
+// other sockets by path, and no other family.
+func TestFilterSocketpairAllowsOnlyConnectedUnixPairs(t *testing.T) {
+	const allow, eperm = uint32(seccompRetAllow), uint32(seccompRetErrno | linuxEPERM)
+	for goarch, audit := range seccompArches {
+		for _, opt := range []filterOptions{{}, {unixStream: true}, {unixSeqpacket: true, truncate: true}, {unixStream: true, unixSeqpacket: true}} {
+			prog, err := buildSeccompProgram(goarch, audit, 4242, opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			nr, _, _ := syscallNR(goarch, "socketpair")
+			pair := func(domain, typ uint32) uint32 { return evalSeccompBPF(t, prog, uint32(nr), audit, domain, 0, typ, 0) }
+			for _, typ := range append(withSocketFlags(sockStream), withSocketFlags(sockSeqpacket)...) {
+				if got := pair(afUnix, typ); got != allow {
+					t.Errorf("%s %+v: socketpair(AF_UNIX, %#x) = %#x, want allow", goarch, opt, typ, got)
+				}
+			}
+			for _, typ := range append(withSocketFlags(testSockDgram), testSockRaw, testSockRaw|sockCloexec, 0, 4, sockStream|0x4000) {
+				if got := pair(afUnix, typ); got != eperm {
+					t.Errorf("%s %+v: socketpair(AF_UNIX, %#x) = %#x, want EPERM", goarch, opt, typ, got)
+				}
+			}
+			for _, domain := range []uint32{testAFInet, testAFInet6, testAFNetlink, 30 /* AF_TIPC */} {
+				if got := pair(domain, sockStream); got != eperm {
+					t.Errorf("%s %+v: socketpair(domain %d) = %#x, want EPERM", goarch, opt, domain, got)
+				}
+			}
+		}
+	}
+}
+
 func TestDeniedGroupsAreWellFormed(t *testing.T) {
 	seen := map[string]bool{}
 	for _, g := range deniedGroups {

@@ -78,6 +78,7 @@ func TestSyscallTableMatchesGoSyscallPackage(t *testing.T) {
 		"add_key": syscall.SYS_ADD_KEY, "request_key": syscall.SYS_REQUEST_KEY, "keyctl": syscall.SYS_KEYCTL,
 		"rt_sigqueueinfo": syscall.SYS_RT_SIGQUEUEINFO, "rt_tgsigqueueinfo": syscall.SYS_RT_TGSIGQUEUEINFO,
 		"perf_event_open": syscall.SYS_PERF_EVENT_OPEN,
+		"connect":         syscall.SYS_CONNECT, "bind": syscall.SYS_BIND, "listen": syscall.SYS_LISTEN, "socketpair": syscall.SYS_SOCKETPAIR,
 	} {
 		if got := nr(name); got != want {
 			t.Errorf("syscallTable[%s][%q] = %d, want %d", runtime.GOARCH, name, got, want)

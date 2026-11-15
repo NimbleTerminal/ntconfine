@@ -183,8 +183,19 @@ func renderLandlock() string {
 	} {
 		fmt.Fprintf(&b, "| %s | %s |\n", row.on, bitNames(fs, landlockFSNames, row.mask))
 	}
+	ticks := func(paths []string) string { return "`" + strings.Join(paths, "`, `") + "`" }
+	for _, row := range []struct {
+		on   string
+		mask uint64
+	}{
+		{"with `Policy.GPU`, the NVIDIA device nodes present: " + ticks(gpuDevicePatterns), accessGPUDevice},
+		{"with `Policy.GPU`: " + ticks(gpuReadPaths), accessReadPath},
+		{"with `Policy.GPU`, of the worker's own process: " + ticks(gpuSelfWritePaths), accessGPUSelfWrite},
+	} {
+		fmt.Fprintf(&b, "| %s | %s |\n", row.on, bitNames(fs, landlockFSNames, row.mask))
+	}
 	fmt.Fprintf(&b, "\n`Policy.ProxySocket` needs Landlock ABI %d (Linux %s), the first that mediates connecting to a pathname Unix socket. On an older kernel a policy that sets it is refused.\n", resolveUnixMinABI, resolveUnixMinKernel)
-	fmt.Fprintf(&b, "\nA path that is a file rather than a directory receives only the rights above that are also in: %s.\n\n", bitNames(fs, landlockFSNames, accessFileMask))
+	fmt.Fprintf(&b, "\nA path that is a file rather than a directory receives only the rights above that are also in: %s. The proxy socket's right is the exception: it is given to the socket file itself.\n\n", bitNames(fs, landlockFSNames, accessFileMask))
 
 	b.WriteString("Every filesystem right the kernel's ABI supports is handled, so anything not granted above is denied:\n\n")
 	b.WriteString("| From ABI | Rights handled |\n| --- | --- |\n")
@@ -219,7 +230,7 @@ func renderSeccomp() string {
 	fmt.Fprintf(&b, "- **Architectures:** %s. A syscall from any other architecture, or with a number at or above `%#x` (the x32 ABI), kills the process.\n", strings.Join(archList, ", "), uint32(x32Bit))
 	b.WriteString("- **`clone3`** returns `ENOSYS`, so `glibc` falls back to `clone`, whose flags can be inspected.\n")
 	fmt.Fprintf(&b, "- **`clone`** returns `EPERM` if any namespace flag in `%#x` (`CLONE_NEW*`) is set; ordinary thread and process creation is allowed.\n", uint32(cloneNewMask))
-	fmt.Fprintf(&b, "- **`open`** and **`openat`** return `EPERM` if `O_TRUNC` (`%#x`) is set, unless the policy sets `Policy.AllowTruncate`. Then they and `truncate` are not filtered, and Landlock's truncate right decides per file.\n", uint32(oTruncMask))
+	fmt.Fprintf(&b, "- **`open`** and **`openat`** return `EPERM` if `O_TRUNC` (`%#x`) is set, unless the policy sets `Policy.AllowTruncate` or `Policy.GPU` (the NVIDIA library opens files of its own process that way). Then they and `truncate` are not filtered, and Landlock's truncate right decides per file.\n", uint32(oTruncMask))
 	var codes []string
 	for _, c := range []struct {
 		name string
@@ -237,6 +248,9 @@ func renderSeccomp() string {
 	fmt.Fprintf(&b, "- **`socket`** is denied outright (below) unless the policy sets `Policy.ProxySocket`. Then it is allowed only for domain `AF_UNIX` (`%d`) with type `SOCK_STREAM` (`%d`), alone or with `SOCK_NONBLOCK` (`%#x`) and `SOCK_CLOEXEC` (`%#x`); any other domain, type or flag returns `EPERM`.\n",
 		afUnix, sockStream, uint32(sockNonblock), uint32(sockCloexec))
 	fmt.Fprintf(&b, "- **`socket`** with `Policy.GPU`: also allowed for `AF_UNIX` with type `SOCK_SEQPACKET` (`%d`) and the same two flags. The NVIDIA library creates one such socket while starting and fails if it cannot.\n", sockSeqpacket)
+	fmt.Fprintf(&b, "- **`socketpair`** is allowed only for `AF_UNIX` with type `SOCK_STREAM` or `SOCK_SEQPACKET` and the same two flags, under every policy. Anything else returns `EPERM`, datagram pairs included: either end of one could address any datagram socket on the machine by path.\n")
+	fmt.Fprintf(&b, "- **`%s`** return `EPERM` under every policy except one that sets `Policy.GPU`, so a worker cannot give a socket a name or start listening on one. The NVIDIA library names a socket of its own and listens on it while starting, and fails if it cannot.\n", strings.Join(socketServerDenied, "`** and **`"))
+	fmt.Fprintf(&b, "- **`%s`** with `Policy.GPU` and no `Policy.ProxySocket`: returns `EPERM`, so the socket that policy allows cannot be connected to anything, on any kernel.\n", strings.Join(gpuSocketDenied, "`**, **`"))
 	b.WriteString("- **Denied with `EPERM`:**\n")
 	for _, g := range deniedGroups {
 		calls := make([]string, len(g.Calls))
