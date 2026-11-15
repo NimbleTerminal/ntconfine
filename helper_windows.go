@@ -145,6 +145,9 @@ func KillHelper(pid int) {
 	}
 }
 
+// MetadataAvailable is not available on this platform.
+func MetadataAvailable(HelperConfig) error { return ErrUnavailable }
+
 // RunStage is not supported on Windows.
 func RunStage([]string) error { return ErrUnavailable }
 

@@ -198,12 +198,13 @@ func run(stageBin, workerBin, inputDir string) error {
 
 A worker that runs an agent, a build or a model usually needs more than a decoder does.
 Each of these is off by default, and [`SECURITY.md`](SECURITY.md) says exactly what each
-one grants and exposes (sections 3, 5, 6 and 7).
+one grants and exposes (sections 3 and 5 to 8).
 
 | Field | What it allows | Where |
 | --- | --- | --- |
 | `Policy.AllowTruncate` | Overwriting and truncating files under `WritePaths`. Without it the Linux stage refuses every open with `O_TRUNC`, which is how most programs write a file | Matters on Linux; no effect on macOS |
 | `Policy.AllowSignals` | Signalling the processes in the worker's own sandbox: the ones it starts, and a started process signalling itself. Without it a shell cannot stop a job, `timeout` cannot fire, and `abort()` in a child does not work. Nothing outside the sandbox can be signalled either way | Linux 6.12 or later (Landlock ABI 6); refused on older kernels. No effect on macOS, where a worker cannot start a process |
+| `Policy.AllowMetadata` | Changing the mode, timestamps, owner and attributes of files under `WritePaths`, and nowhere else. Without it `touch`, `chmod`, `cp -p`, `tar`, a linker and `git init` all fail on Linux | Linux where an unprivileged user namespace has full rights: not Ubuntu 23.10+ until the AppArmor profile in `packaging/apparmor` is installed, and not most containers. No effect on macOS |
 | `Policy.ProxySocket` | Connecting to one Unix stream socket that the host listens on, and to nothing else. Put the allowlist and any credentials in the host process behind it | macOS; Linux 7.1 or later (Landlock ABI 9). Refused on older kernels |
 | `Policy.GPU` | GPU computation | Apple silicon; Linux with the NVIDIA driver |
 | `HelperConfig.Dir` | The worker's working directory. Required with `Policy.GPU`, and must be a directory the worker may read | Everywhere |
@@ -213,13 +214,16 @@ pol := ntconfine.DefaultPolicy(workerBin, "/opt/models")
 pol.WritePaths = []string{scratch}
 pol.AllowTruncate = true
 pol.AllowSignals = true
+pol.AllowMetadata = true
 pol.ProxySocket = "/run/myapp/egress.sock" // the host is already listening here
 pol.GPU = true
 
-if sup := ntconfine.Probe(); !sup.ProxySocket || !sup.GPU {
+if sup := ntconfine.Probe(); !sup.ProxySocket || !sup.GPU || !sup.Signals {
 	// StartHelper would return ErrUnavailable: a policy that cannot be
 	// enforced here is refused, never run with less.
 }
+// AllowMetadata can only be checked by running the stage once:
+// ntconfine.MetadataAvailable(cfg) returns nil, or the reason.
 helper, err := ntconfine.StartHelper(ntconfine.HelperConfig{
 	Policy:     pol,
 	WorkerPath: workerBin,
@@ -240,9 +244,19 @@ Things to know before relying on them:
   because the NVIDIA library needs to. It cannot connect out unless a proxy socket is also
   set. You still list the CUDA library directory, `/etc/ld.so.cache`, `/usr/share/nvidia`
   and the model in `ReadPaths`.
-- **Changing a file's mode, owner, timestamps or attributes is refused on Linux**, by any
-  route: `chmod`, `touch`, `cp -p`, `install`, and so `git init` and a compiler's linker,
-  all fail in the box today. Landlock cannot yet confine these calls to the writable paths.
+- **Changing a file's mode, owner, timestamps or attributes is refused on Linux unless
+  `AllowMetadata` is set**, by any route: `chmod`, `touch`, `cp -p`, `install`, and so
+  `git init` and a compiler's linker. With it set, the stage is two processes, not one:
+  the one the host started stays outside a mount namespace and waits for the worker.
+- **With `AllowMetadata`, give the worker paths, not descriptors, for files and
+  directories.** A file or directory the host opened is on the host's mount, where nothing
+  stops the worker changing its mode, times and attributes (and, from a directory, those
+  of other files). The stage refuses to start a worker that inherits one, in `ExtraFiles`
+  or as standard input or output; pipes and sockets are fine. Do not send one over the
+  connection afterwards either: the stage cannot see that.
+- **On Ubuntu, `AllowMetadata` needs a one-time step as root**: install the AppArmor
+  profile from `packaging/apparmor/ntconfine-stage`, with the path of your stage binary in
+  it. Until then the policy is refused with a message that says so.
 - **`kill` is refused on Linux unless `AllowSignals` is set.**
 
 ---
@@ -279,7 +293,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 The agent-workload options above are the fields `allow_truncate`, `allow_signals`,
-`proxy_socket` and `gpu`
+`allow_metadata`, `proxy_socket` and `gpu`
 of `Policy`, and `start_stage_in(stage_bin, &spec, Some(dir))` sets the working directory:
 
 ```rust

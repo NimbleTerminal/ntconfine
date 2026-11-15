@@ -383,6 +383,14 @@ func RunStage(args []string) error {
 	default:
 		return fmt.Errorf("ntconfine: usage: %s <spec>", StageArg)
 	}
+	inner := inStageNamespace()
+	if token == stageProbeToken {
+		if inner {
+			return runStageProbe()
+		}
+		return runInNamespace(args, token, "", -1)
+	}
+	argToken := token
 	if fromFD, ok, err := confine.ReadSpecFromFD(token); ok {
 		if err != nil {
 			return err
@@ -393,7 +401,35 @@ func RunStage(args []string) error {
 	if err != nil {
 		return err
 	}
-	return RunStagePolicy(spec.Policy, spec.WorkerPath, spec.WorkerArgs)
+	if spec.Policy.AllowMetadata && !inner {
+		// Everything is checked again by the inner stage; checking here
+		// too reports a bad policy before a process is spent on it.
+		if err := spec.Policy.Validate(); err != nil {
+			return err
+		}
+		if cgoLinked() {
+			return ErrCgoStage
+		}
+		// Who owns the worker binary can only be checked out here: in the
+		// namespace every other owner looks the same. The check is made on
+		// the open file, which the inner stage is given, so that it holds
+		// for the file and not for whatever the path names a moment later.
+		resolved, err := VerifyBinary(spec.WorkerPath)
+		if err != nil {
+			return err
+		}
+		workerFD, err := pinWorkerBinary(resolved)
+		if err != nil {
+			return err
+		}
+		err = runInNamespace(args, argToken, token, workerFD)
+		_ = syscall.Close(workerFD)
+		return err
+	}
+	if inner && spec.Policy.AllowMetadata {
+		adoptPinnedWorker()
+	}
+	return runStagePolicy(spec.Policy, spec.WorkerPath, spec.WorkerArgs, inner)
 }
 
 func setClampedRlimit(resource int, target uint64) error {
@@ -442,9 +478,19 @@ func applyResourceLimits(pol Policy) error {
 // RunStagePolicy confines all OS threads of the current process according to pol
 // and replaces the process with workerPath. It returns only on failure before
 // Landlock restrict(); after restrict() succeeds, any failure exits the process.
+//
+// A policy that sets AllowMetadata needs the mount namespace that only
+// RunStage sets up, and is refused here.
 func RunStagePolicy(pol Policy, workerPath string, workerArgs []string) error {
+	return runStagePolicy(pol, workerPath, workerArgs, false)
+}
+
+func runStagePolicy(pol Policy, workerPath string, workerArgs []string, inNamespace bool) error {
 	if err := pol.Validate(); err != nil {
 		return err
+	}
+	if pol.AllowMetadata && !inNamespace {
+		return fmt.Errorf("%w: Policy.AllowMetadata needs the stage to be started through RunStage", ErrUnavailable)
 	}
 	// Checked before anything is applied: in a cgo-linked stage the Landlock
 	// and seccomp calls below cannot reach every thread and would fail with a
@@ -457,8 +503,24 @@ func RunStagePolicy(pol Policy, workerPath string, workerArgs []string) error {
 		return fmt.Errorf("%w: no supported GPU device on this machine (looked for the NVIDIA device nodes)", ErrUnavailable)
 	}
 	resolvedWorker, err := VerifyBinary(workerPath)
+	releasePinnedWorker()
 	if err != nil {
 		return err
+	}
+	if pol.AllowMetadata {
+		// Before anything else is applied, and before the capability this
+		// needs is given up. From here on the filter may stop refusing the
+		// metadata calls, because the kernel refuses them on every mount
+		// but the writable ones.
+		if err := makeMountsReadOnly(pol.WritePaths, pol.GPU); err != nil {
+			return err
+		}
+		if err := confineInheritedDescriptors(); err != nil {
+			return err
+		}
+		if err := dropCapabilities(); err != nil {
+			return err
+		}
 	}
 	if err := applyResourceLimits(pol); err != nil {
 		return err
@@ -534,6 +596,7 @@ func RunStagePolicy(pol Policy, workerPath string, workerArgs []string) error {
 		unixSeqpacket: pol.GPU,
 		truncate:      pol.AllowTruncate || pol.GPU,
 		signals:       pol.AllowSignals,
+		metadata:      pol.AllowMetadata,
 	}); err != nil {
 		fmt.Fprintln(os.Stderr, "ntconfine:", err)
 		os.Exit(1)

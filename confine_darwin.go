@@ -236,6 +236,18 @@ const (
 	gpuShaderCompilerService = "com.apple.MTLCompilerService"
 )
 
+func ownerCheckedOutsideNamespace(os.FileInfo) bool { return false }
+
+// MetadataAvailable reports whether a worker can be given
+// Policy.AllowMetadata. On macOS that needs nothing: the profile already
+// confines changes of mode, times and attributes to WritePaths.
+func MetadataAvailable(HelperConfig) error {
+	if !Available() {
+		return ErrUnavailable
+	}
+	return nil
+}
+
 // resolveProxySocket returns path with the symlinks in its directory
 // resolved (on macOS /tmp and /var are symlinks into /private), leaving the
 // final element as given. Where part of the directory does not exist yet,

@@ -415,6 +415,88 @@ func TestSignalsFilterChangesOnlyKillTgkillTkill(t *testing.T) {
 	}
 }
 
+// AllowMetadata stops the filter refusing the calls that change a file's
+// mode, times, owner and attributes, except a mode with a set-ID bit, and
+// changes nothing else. openat2 is released only together with truncation.
+func TestMetadataFilterChangesOnlyMetadataCalls(t *testing.T) {
+	const allow, eperm = uint32(seccompRetAllow), uint32(seccompRetErrno | linuxEPERM)
+	args := [][4]uint32{{0, 0, 0, 0}, {0, 0, 0o755, 0o755}, {4242, 0, 0, 0}, {afUnix, 0, sockStream, 0}, {cloneNewMask, 0, oTruncMask, oTruncMask}}
+	for goarch, audit := range seccompArches {
+		closed, err := buildSeccompProgram(goarch, audit, 4242, filterOptions{truncate: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		open, err := buildSeccompProgram(goarch, audit, 4242, filterOptions{truncate: true, metadata: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		changed := map[uint32]bool{}
+		for _, name := range append(slices.Clone(metadataLeftToMounts), "openat2") {
+			nr, ok, _ := syscallNR(goarch, name)
+			if !ok {
+				continue
+			}
+			changed[uint32(nr)] = true
+			if got := evalSeccompBPF(t, closed, uint32(nr), audit, 0, 0, 0o644, 0o644); got != eperm {
+				t.Errorf("%s: %s = %#x without AllowMetadata, want EPERM", goarch, name, got)
+			}
+			if got := evalSeccompBPF(t, open, uint32(nr), audit, 0, 0, 0o644, 0o644); got != allow {
+				t.Errorf("%s: %s = %#x with AllowMetadata, want allow", goarch, name, got)
+			}
+		}
+		if len(changed) < 12 {
+			t.Fatalf("%s: only %d metadata calls checked", goarch, len(changed))
+		}
+		for nr := uint32(0); nr < 600; nr++ {
+			if changed[nr] {
+				continue
+			}
+			for _, a := range args {
+				if want, got := evalSeccompBPF(t, closed, nr, audit, a[0], a[1], a[2], a[3]), evalSeccompBPF(t, open, nr, audit, a[0], a[1], a[2], a[3]); got != want {
+					t.Fatalf("%s: syscall %d args %v: %#x with AllowMetadata, %#x without", goarch, nr, a, got, want)
+				}
+			}
+		}
+		// A mode with a set-ID bit is refused in whichever argument holds it.
+		for _, c := range chmodModeArg {
+			nr, ok, _ := syscallNR(goarch, c.name)
+			if !ok {
+				continue
+			}
+			for _, mode := range []uint32{0o4755, 0o2755, 0o6000} {
+				a1, a2 := uint32(0), uint32(0)
+				if c.arg == seccompOffArg1Lo {
+					a1 = mode
+				} else {
+					a2 = mode
+				}
+				if got := evalSeccompBPF(t, open, uint32(nr), audit, 0, 0, a1, a2); got != eperm {
+					t.Errorf("%s: %s with mode %#o = %#x, want EPERM", goarch, c.name, mode, got)
+				}
+			}
+			// The sticky bit is not a set-ID bit.
+			if got := evalSeccompBPF(t, open, uint32(nr), audit, 0, 0, 0o1777, 0o1777); got != allow {
+				t.Errorf("%s: %s with mode 01777 = %#x, want allow", goarch, c.name, got)
+			}
+		}
+		// Without truncation left to Landlock, openat2 stays refused.
+		noTrunc, err := buildSeccompProgram(goarch, audit, 4242, filterOptions{metadata: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nr, _, _ := syscallNR(goarch, "openat2")
+		if got := evalSeccompBPF(t, noTrunc, uint32(nr), audit, 0, 0, 0, 0); got != eperm {
+			t.Errorf("%s: openat2 = %#x with AllowMetadata alone, want EPERM", goarch, got)
+		}
+		for _, name := range []string{"mount", "umount2", "mount_setattr", "unshare", "setns", "pivot_root", "open_tree", "move_mount"} {
+			nr, _, _ := syscallNR(goarch, name)
+			if got := evalSeccompBPF(t, open, uint32(nr), audit, 0, 0, 0, 0); got != eperm {
+				t.Errorf("%s: %s = %#x with AllowMetadata, want EPERM", goarch, name, got)
+			}
+		}
+	}
+}
+
 func TestDeniedGroupsAreWellFormed(t *testing.T) {
 	seen := map[string]bool{}
 	for _, g := range deniedGroups {

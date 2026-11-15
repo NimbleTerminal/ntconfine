@@ -203,6 +203,10 @@ type filterOptions struct {
 	unixSeqpacket bool
 	// truncate leaves truncate(2) and O_TRUNC to Landlock.
 	truncate bool
+	// metadata stops refusing the calls that change a file's mode, times,
+	// owner and extended attributes. The caller must have made every mount
+	// but the writable paths read-only first.
+	metadata bool
 	// signals leaves kill, tgkill and tkill to Landlock's signal scope,
 	// which keeps them inside the worker's own sandbox. The caller must
 	// have that scope in force.
@@ -223,6 +227,33 @@ type filterOptions struct {
 //
 // With a proxy socket the worker has to connect, and Landlock decides where.
 var gpuSocketDenied = []string{"connect"}
+
+// metadataLeftToMounts stop being refused when the policy sets
+// AllowMetadata. They change a file without opening it for writing, which
+// Landlock does not mediate; the read-only mounts the stage sets up for such
+// a policy do. truncate is not among them: it has its own option.
+var metadataLeftToMounts = []string{
+	"chmod", "fchmod", "fchmodat", "fchmodat2",
+	"chown", "lchown", "fchown", "fchownat",
+	"utime", "utimes", "futimesat", "utimensat",
+	"setxattr", "lsetxattr", "fsetxattr",
+	"removexattr", "lremovexattr", "fremovexattr",
+}
+
+// chmodModeArg gives, for each call that sets a file's mode, the offset of
+// the argument holding it. With AllowMetadata these calls still return EPERM
+// if the mode has a bit of modeSetIDBits: a worker has no business making a
+// file that runs as its user for whoever executes it.
+var chmodModeArg = []struct {
+	name string
+	arg  uint32
+}{
+	{"chmod", seccompOffArg1Lo}, {"fchmod", seccompOffArg1Lo},
+	{"fchmodat", seccompOffArg2Lo}, {"fchmodat2", seccompOffArg2Lo},
+}
+
+// modeSetIDBits are S_ISUID and S_ISGID.
+const modeSetIDBits = 0o6000
 
 // signalsLeftToLandlock stop being refused when the policy sets
 // AllowSignals, together with the limit on tgkill and tkill. The other ways
@@ -300,6 +331,32 @@ func buildSeccompProgram(goarch string, arch, selfPID uint32, opt filterOptions)
 	f, err := argFilteredSyscalls(goarch)
 	if err != nil {
 		return nil, err
+	}
+	if opt.metadata {
+		for _, name := range metadataLeftToMounts {
+			if nr, ok, err := syscallNR(goarch, name); err != nil {
+				return nil, err
+			} else if ok {
+				denied = slices.DeleteFunc(denied, func(d uintptr) bool { return d == nr })
+			}
+		}
+		// openat2 is refused only because the O_TRUNC check below cannot
+		// see inside its argument. With truncation left to Landlock too,
+		// there is nothing left for that refusal to protect.
+		if opt.truncate {
+			nr, err := need("openat2")
+			if err != nil {
+				return nil, err
+			}
+			denied = slices.DeleteFunc(denied, func(d uintptr) bool { return d == nr })
+		}
+		for _, c := range chmodModeArg {
+			if nr, ok, err := syscallNR(goarch, c.name); err != nil {
+				return nil, err
+			} else if ok {
+				socketBlocks = append(socketBlocks, argBitsFilter(uint32(nr), c.arg, modeSetIDBits, eperm)...)
+			}
+		}
 	}
 	if opt.signals {
 		for _, name := range signalsLeftToLandlock {

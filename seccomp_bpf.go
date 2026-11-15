@@ -87,6 +87,18 @@ func unixSocketFilter(socketNR, eperm uint32, types []uint32) []sockFilter {
 	)
 }
 
+// argBitsFilter is a block that answers the call nr with errno if the
+// argument at offset arg has any bit of mask set, and allows it otherwise.
+func argBitsFilter(nr, arg, mask, errno uint32) []sockFilter {
+	return []sockFilter{
+		{Code: bpfJMP | bpfJEQ | bpfK, JT: 0, JF: 4, K: nr},
+		{Code: bpfLD | bpfW | bpfABS, K: arg},
+		{Code: bpfJMP | bpfJSET | bpfK, JT: 0, JF: 1, K: mask},
+		{Code: bpfRET | bpfK, K: errno},
+		{Code: bpfRET | bpfK, K: seccompRetAllow},
+	}
+}
+
 // withSocketFlags returns a socket type alone and with each combination of
 // the two creation flags.
 func withSocketFlags(typ uint32) []uint32 {

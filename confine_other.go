@@ -45,6 +45,9 @@ func KillHelper(int) {}
 
 func killHelperProcess(*os.Process) {}
 
+// MetadataAvailable is not available on this platform.
+func MetadataAvailable(HelperConfig) error { return ErrUnavailable }
+
 // RunStage is not available on this platform.
 func RunStage([]string) error { return ErrUnavailable }
 

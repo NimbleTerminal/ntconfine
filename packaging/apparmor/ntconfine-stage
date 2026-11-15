@@ -1,0 +1,25 @@
+# AppArmor profile that lets ntconfine-stage use Policy.AllowMetadata on
+# Ubuntu 23.10 and later, where an unprivileged program may create a user
+# namespace but is given no rights inside it unless a profile says so
+# (kernel.apparmor_restrict_unprivileged_userns = 1).
+#
+# It confines nothing: ntconfine-stage confines the worker itself, with
+# Landlock, seccomp and a mount namespace. It only names the one program
+# that may create that namespace.
+#
+# Install, as root:
+#
+#   install -m 644 packaging/apparmor/ntconfine-stage /etc/apparmor.d/ntconfine-stage
+#   apparmor_parser -r /etc/apparmor.d/ntconfine-stage
+#
+# The path below must be where ntconfine-stage is installed. A program that
+# re-executes itself as the stage needs a profile naming its own path.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile ntconfine-stage /usr/local/bin/ntconfine-stage flags=(unconfined) {
+  userns,
+
+  include if exists <local/ntconfine-stage>
+}

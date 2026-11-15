@@ -121,6 +121,32 @@ type Policy struct {
 	// inside it, the worker does not start. On macOS it changes nothing:
 	// a worker there cannot start another process at all.
 	AllowSignals bool `json:"allow_signals,omitempty"`
+	// AllowMetadata lets the worker change the mode, timestamps, owner and
+	// extended attributes of the files it may write, which is what chmod,
+	// touch, cp -p, install, a compiler's linker and git all do. Which
+	// files those are is still decided by WritePaths; nothing outside them
+	// can be changed.
+	//
+	// It matters on Linux, where the stage's syscall filter otherwise
+	// refuses these calls everywhere, because Landlock cannot confine them
+	// to a path. With this set the stage runs the worker in a mount
+	// namespace of its own in which everything but WritePaths is
+	// read-only, and the kernel refuses them there. The setuid and setgid
+	// bits stay refused. Inside that namespace files owned by anyone but
+	// the worker's user appear to belong to "nobody".
+	//
+	// The read-only mounts do not cover a file or directory the host
+	// opened: the stage does not start a worker that inherits one (in
+	// ExtraFiles, or as standard input or output), and a host must not
+	// send one over a socket afterwards. Pipes and sockets are fine.
+	//
+	// That needs an unprivileged user namespace with full rights inside
+	// it, which some systems withhold (Ubuntu 23.10 and later, unless an
+	// AppArmor profile for the stage binary is installed; most
+	// containers). MetadataAvailable reports it. Where it cannot be done
+	// the worker does not start. On macOS it changes nothing: the sandbox
+	// there already confines these calls to WritePaths.
+	AllowMetadata bool `json:"allow_metadata,omitempty"`
 	// GPU lets the worker use the machine's GPU for computation. It is off
 	// by default and, when on, grants the least that makes the GPU usable:
 	// on Apple silicon, opening the GPU device and reaching the system's

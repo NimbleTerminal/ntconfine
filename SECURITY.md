@@ -23,7 +23,7 @@ untrusted queries).
 | --- | --- |
 | Memory corruption, parser bugs, or logic flaws inside the worker or its native libraries (`libmpv`, `ffmpeg`, PDFium, image/font decoders) | Running **untrusted or adversarial binaries** (`Policy.ExecPaths` must contain trusted local executables) |
 | Arbitrary file reads (`$HOME`, `~/.ssh`, `/etc`, credential stores) or directory enumeration outside `Policy.ReadPaths` / `Policy.ExecPaths` | **Kernel exploits** (the worker shares the host OS kernel) |
-| File creation, modification, truncation, chmod/chown/xattr/chattr on readable files (unless under `Policy.WritePaths`) | **Speculative execution / CPU side channels** across processes on the same core |
+| File creation, modification, truncation, chmod/chown/xattr/chattr on readable files (unless under `Policy.WritePaths`; on Linux chmod/chown/xattr are refused there too unless the policy sets `Policy.AllowMetadata`, section 8) | **Speculative execution / CPU side channels** across processes on the same core |
 | Outbound or inbound network connections (`socket`, TCP/UDP, Unix domain sockets), except the one host-owned socket a policy may name in `Policy.ProxySocket` (section 5) and, with `Policy.GPU` on Linux, inbound connections to a socket the worker listens on (section 6) | **Hard kernel RSS/VM enforcement on macOS** (Darwin ignores `setrlimit(RLIMIT_AS)`; macOS hosts must enforce per-request deadlines and payload caps in their IPC protocol) |
 | Terminal escape injection via `/dev/tty` or raw worker `stderr` | |
 | Signaling any process outside the sandbox (`kill`, `tgkill`, `pidfd_send_signal`), and by default any process but the worker's own first one (section 7), or host FD/memory theft (`pidfd_getfd`, `process_vm_readv`, `ptrace`) | |
@@ -168,6 +168,8 @@ Network and IPC rights are handled with no allow rules, so they are denied outri
 - **`socketpair`** is allowed only for `AF_UNIX` with type `SOCK_STREAM` or `SOCK_SEQPACKET` and the same two flags, under every policy. Anything else returns `EPERM`, datagram pairs included: either end of one could address any datagram socket on the machine by path.
 - **`bind`** and **`listen`** return `EPERM` under every policy except one that sets `Policy.GPU`, so a worker cannot give a socket a name or start listening on one. The NVIDIA library names a socket of its own and listens on it while starting, and fails if it cannot.
 - **`connect`** with `Policy.GPU` and no `Policy.ProxySocket`: returns `EPERM`, so the socket that policy allows cannot be connected to anything, on any kernel.
+- **Filesystem metadata mutation** (the group below) is denied outright unless the policy sets `Policy.AllowMetadata`. Then these are not filtered: `chmod`, `fchmod`, `fchmodat`, `fchmodat2`, `chown`, `lchown`, `fchown`, `fchownat`, `utime`, `utimes`, `futimesat`, `utimensat`, `setxattr`, `lsetxattr`, `fsetxattr`, `removexattr`, `lremovexattr`, `fremovexattr`. The stage has first made every mount read-only but the writable paths (section 8), so the kernel refuses them everywhere else. `truncate` is not among them; `openat2` is released as well if the policy also sets `Policy.AllowTruncate`.
+- With `Policy.AllowMetadata`, `chmod`, `fchmod`, `fchmodat`, `fchmodat2` still return `EPERM` for a mode with a set-ID bit (`06000`, `S_ISUID` and `S_ISGID`).
 - **Denied with `EPERM`:**
   - **Network and IPC:** `socket`, `openat2`.
   - **Cross-process signals and FD/memory inspection:** `kill`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `pidfd_send_signal`, `pidfd_open`, `pidfd_getfd`, `process_vm_readv`, `process_vm_writev`, `process_madvise`, `ptrace`, `kcmp`.
@@ -509,7 +511,140 @@ the simulator that nothing else about the filter changes.
 
 ---
 
-## 8. Descriptor, Environment & Lifecycle Hygiene
+## 8. File Metadata: an Opt-In for Workers That Build and Edit
+
+By default a Linux worker cannot change a file's mode, timestamps, owner or extended
+attributes at all, even on a file it may write. Landlock does not mediate those calls
+(confirmed from inside a Landlock domain on Linux 7.0, 7.1.0 and 7.3.4: `chmod`, `utimensat`,
+`chown` and `setxattr` on a file outside every writable path all succeeded), so the filter
+refuses them everywhere. Running ordinary tools in the box showed the cost: `touch`,
+`chmod`, `cp -p`, `install`, `tar`, `make`, a compiler's linker, Python's file copying and
+`git init` all fail.
+
+`Policy.AllowMetadata` lets a worker make those changes to what it may write and to
+nothing else.
+
+### How it is enforced
+
+The stage runs the worker in a mount namespace of its own, in which **every mount is
+read-only except a bind mount of each `WritePaths` entry**. The kernel's own read-only
+check then refuses a change of mode, times, owner or attributes anywhere else, by path and
+by any descriptor the worker opens, and refuses writes there too, as a second barrier
+beside Landlock. Only then does the filter stop refusing the calls; which ones is in the
+generated region of section 3.
+
+**A descriptor the host opened is not covered by those mounts.** It points at the host's
+own mount, which is not read-only, so through it a worker could change the metadata of the
+file it names, and from a directory descriptor that of any file the user owns. The stage
+therefore examines every descriptor the worker inherits and does not start the worker if
+one is a named file, a directory or a device on a mount that is not read-only. It opens
+`/dev/null` again inside the namespace. A pipe, a socket and a file with no name (a memfd)
+pass. Hand such a worker a path to open, not a descriptor. **The stage cannot see a
+descriptor sent to the worker later over a socket**; see *What it exposes* below.
+
+1. The stage starts itself again inside a new user namespace and a new mount namespace,
+   and stays behind only to pass on the exit status. A running Go program cannot enter a
+   user namespace, so this takes a second process. It holds none of the worker's
+   descriptors and does nothing but wait.
+2. The inner stage checks that it is in a user namespace made for it, one that maps a
+   single user. In anything else, the machine's own namespace included, it touches no mount
+   and the worker does not start.
+3. It makes the mounts private, bind-mounts each writable path onto itself, makes every
+   mount read-only, makes those binds writable again, and checks the result.
+4. It examines the descriptors the worker inherits, as above.
+5. It gives up, on every thread, the two capabilities it held for that, empties the
+   capability bounding set, and checks that none is left.
+6. It continues exactly as a stage without this option: limits, Landlock, the filter, then
+   the worker.
+
+### What it changes for the worker
+
+- **The worker keeps its own user and group numbers.** Files owned by anyone else appear
+  to belong to `nobody`. Access is decided as before; a tool that inspects ownership may
+  remark on it.
+- **A filesystem mounted inside a writable path stays read-only** unless it is listed in
+  `WritePaths` itself.
+- **The set-ID bits stay refused** on the calls that set a mode (section 3). This does not
+  cover the mode given when a file is created; see below.
+- With `Policy.GPU` the proc filesystem is left as it was, because the NVIDIA library
+  writes entries of its own process there. Landlock still limits which.
+
+### Verified, and not
+
+- `TestAllowMetadataStaysInsideWritePaths`, through the whole stage on Linux 7.1.0 and
+  7.3.4 (aarch64, KVM guests) and on Ubuntu 24.04 with Linux 7.0 and an AppArmor profile
+  installed (2026-11-15): inside the writable path, mode, times and owner change, by path
+  and by descriptor; outside it every such change, a write, and a new file are refused; the
+  set-ID bits are refused; remounting, unmounting and a new mount namespace are refused;
+  the worker runs as its own user with no capability in any set.
+- `TestAllowMetadataWithASystemWorker`: a worker that is a root-owned system program
+  starts, is confined the same way, and its exit status reaches the host. (Inside the
+  namespace root's files appear to belong to `nobody`, so the stage checks who owns the
+  worker binary before entering it. It checks the open file and passes it in, and inside
+  the namespace an owner it cannot identify is accepted for that file only, not for
+  whatever the path names by then:
+  `TestOverflowOwnerIsAcceptedOnlyForTheFileTheOuterStageChecked`.)
+- `TestAllowMetadataRefusesFilesAndDirectoriesOpenedByTheHost`, on Linux 7.0.14 (aarch64,
+  Docker Desktop) as root and as an unprivileged user (2026-11-18): a worker handed a file
+  or a directory the host opened does not start, and one handed a pipe does. Before the
+  check existed the same test changed the file's mode through the descriptor, and through
+  the directory descriptor that of a file reached by a path through `..`. Standard input,
+  which is `/dev/null`, can no longer have its mode changed by a worker running as root.
+- `TestAllowMetadataWorkerLifecycle`: the worker's stderr reaches the host, and closing the
+  helper leaves no process behind.
+- `TestMetadataFilterChangesOnlyMetadataCalls`, in the simulator for both architectures.
+- Forty-four ordinary commands run in the box on Ubuntu 24.04 (file tools, `tar`, `rsync`,
+  Python, `gcc`, `make`, `git`, and the ways of signalling a process): 13 succeed under a
+  policy with `AllowTruncate` alone, and 43 with `AllowSignals` and `AllowMetadata` as
+  well. The one left also fails outside any sandbox.
+- With `Policy.GPU` as well: ntbrainbox's live test loaded an 87 GB model and ran a turn in
+  the box on the same machine, in the usual time.
+- **Not run on x86-64**, and the example profile in `packaging/apparmor` has not been
+  installed at its own path: the run above used a profile of the same form naming test
+  binaries.
+
+### Where it is unavailable
+
+It needs an unprivileged user namespace with full rights inside it. Where the system
+withholds that, the worker does not start, with `ErrUnavailable` and the reason, whatever
+`AllowUnsandboxed` says. `MetadataAvailable` runs the stage once to find out.
+
+- **Ubuntu 23.10 and later** let an unprivileged program create a user namespace but give
+  it no rights inside unless an AppArmor profile names the program. Confirmed on Ubuntu
+  24.04: the policy is refused at the first mount step. The fix is a profile for the stage
+  binary, installed once by an administrator; an example is in
+  [`packaging/apparmor/ntconfine-stage`](packaging/apparmor/ntconfine-stage). A package
+  would install it. A program that re-executes itself as the stage needs one naming its
+  own path.
+- **Most containers**, and any host where an administrator has turned unprivileged user
+  namespaces off. Not tested.
+
+### What it exposes, and what is left
+
+- **The mount and user namespace code in the kernel**, to the stage, before the worker
+  runs. The worker itself cannot reach it: it has no capability, and the filter refuses
+  `mount`, `umount2`, `mount_setattr`, `unshare`, `setns` and the rest as before.
+- **A process outside the sandbox for as long as the worker runs**: the outer stage. It
+  runs no code but this library's wait loop, and the worker cannot signal it (Landlock's
+  scope, or the filter where that is missing) or trace it.
+- **A descriptor sent to the worker while it runs** (over its connection to the host or
+  its proxy socket, as `SCM_RIGHTS`) is outside the read-only mounts like any descriptor
+  the host opened, and arrives after the stage has looked. A host must not send a worker
+  under this policy a descriptor for a file or a directory. Not closed: neither the filter
+  nor Landlock can tell where a descriptor came from.
+- **A worker can still create a file with a set-ID bit**, with or without this option, by
+  giving the mode when it creates the file; the filter does not inspect that. Confirmed
+  under Landlock alone on all three kernels. Such a file, in a writable path, would run as
+  the worker's user for whoever executes it. Closing this means filtering the mode
+  argument of the calls that create files, and is not done.
+- **On macOS it changes nothing.** The profile already confines these calls to
+  `WritePaths` (`TestAllowMetadataStaysInsideWritePaths` passes there without any new
+  rule). It does not filter the set-ID bits: a macOS worker can set them on a file it may
+  write.
+
+---
+
+## 9. Descriptor, Environment & Lifecycle Hygiene
 
 - **Atomic `CLOEXEC` creation:** Parent-child sockets and spec pipes use
   `SOCK_CLOEXEC` / `O_CLOEXEC` atomically on Linux and hold `syscall.ForkLock`
@@ -534,7 +669,7 @@ the simulator that nothing else about the filter changes.
 
 ---
 
-## 9. Invariant Checklist for Humans and Coding Agents
+## 10. Invariant Checklist for Humans and Coding Agents
 
 When modifying `ntconfine`, verify every item below:
 

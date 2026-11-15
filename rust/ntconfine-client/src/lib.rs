@@ -52,6 +52,17 @@ pub struct Policy {
     /// Landlock ABI 6 (Linux 6.12); on an older kernel the stage refuses to
     /// start the worker. Matches the Go `Policy.AllowSignals`.
     pub allow_signals: bool,
+    /// Lets the worker change the mode, timestamps, owner and extended
+    /// attributes of the files it may write (`chmod`, `touch`, `cp -p`, a
+    /// linker, `git`), and of nothing else. On Linux the stage then runs the
+    /// worker in a mount namespace of its own, which needs an unprivileged
+    /// user namespace with full rights inside it; where the system withholds
+    /// that (Ubuntu without the AppArmor profile, most containers) the
+    /// stage refuses to start the worker. It also refuses a worker that
+    /// inherits a file or directory the host opened, which those mounts do
+    /// not cover; pass paths, pipes or sockets. Matches the Go
+    /// `Policy.AllowMetadata`.
+    pub allow_metadata: bool,
     /// Lets the worker use the machine's GPU for computation (Apple silicon,
     /// or the NVIDIA driver on Linux). It exposes the GPU driver to the
     /// worker; see `SECURITY.md` section 6. A policy that sets it must be
@@ -75,6 +86,7 @@ impl Policy {
             proxy_socket: String::new(),
             allow_truncate: false,
             allow_signals: false,
+            allow_metadata: false,
             gpu: false,
         }
     }
@@ -378,6 +390,9 @@ impl StageSpec {
         }
         if self.policy.allow_signals {
             json.push_str(",\"allow_signals\":true");
+        }
+        if self.policy.allow_metadata {
+            json.push_str(",\"allow_metadata\":true");
         }
         if self.policy.gpu {
             json.push_str(",\"gpu\":true");
@@ -851,18 +866,25 @@ mod tests {
     #[test]
     fn encode_new_fields_only_when_set() {
         let json = decode(&StageSpec::new("/bin/true", vec![], Policy::default()));
-        for absent in ["proxy_socket", "allow_truncate", "allow_signals", "gpu"] {
+        for absent in [
+            "proxy_socket",
+            "allow_truncate",
+            "allow_signals",
+            "allow_metadata",
+            "gpu",
+        ] {
             assert!(!json.contains(absent), "{absent} in {json}");
         }
         let mut pol = Policy::default();
         pol.proxy_socket = "/run/p/\"q\".sock".to_string();
         pol.allow_truncate = true;
         pol.allow_signals = true;
+        pol.allow_metadata = true;
         pol.gpu = true;
         let json = decode(&StageSpec::new("/bin/true", vec![], pol));
         assert!(
             json.ends_with(
-                r#","proxy_socket":"/run/p/\"q\".sock","allow_truncate":true,"allow_signals":true,"gpu":true}}"#
+                r#","proxy_socket":"/run/p/\"q\".sock","allow_truncate":true,"allow_signals":true,"allow_metadata":true,"gpu":true}}"#
             ),
             "{json}"
         );

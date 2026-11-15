@@ -28,7 +28,7 @@ const (
 
 func TestMain(m *testing.M) {
 	if len(os.Args) == 3 && os.Args[1] == StageArg {
-		fmt.Println(RunStage(os.Args[1:])) // stage: never returns on success
+		fmt.Fprintln(os.Stderr, RunStage(os.Args[1:])) // stage: never returns on success; reports as cmd/ntconfine-stage does
 		os.Exit(9)
 	}
 	if len(os.Args) >= 2 && os.Args[1] == stderrMarker {

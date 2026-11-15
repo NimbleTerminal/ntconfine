@@ -34,7 +34,7 @@ func verifyBinaryPlatform(resolved string, st os.FileInfo) error {
 	}
 	if raw, ok := st.Sys().(*syscall.Stat_t); ok {
 		euid := os.Geteuid()
-		if euid >= 0 && raw.Uid != uint32(euid) && raw.Uid != 0 {
+		if euid >= 0 && raw.Uid != uint32(euid) && raw.Uid != 0 && !ownerCheckedOutsideNamespace(st) {
 			return fmt.Errorf("ntconfine: binary %s has untrusted owner uid %d (want %d or 0)", resolved, raw.Uid, euid)
 		}
 	}
@@ -76,6 +76,11 @@ func commandWithMode(cfg HelperConfig, ephemeral bool) (*exec.Cmd, Support, *con
 	}
 	if cfg.Policy.AllowSignals && sup.Available && !sup.Signals {
 		return nil, Support{}, nil, nil, fmt.Errorf("%w: this system cannot keep a worker's signals inside its sandbox (%s)", ErrUnavailable, sup.Detail)
+	}
+	if cfg.Policy.AllowMetadata && sup.Available {
+		if err := MetadataAvailable(cfg); err != nil {
+			return nil, Support{}, nil, nil, err
+		}
 	}
 	// The same holds for the GPU: where it cannot be granted under the
 	// sandbox, the answer is not to run without the sandbox.

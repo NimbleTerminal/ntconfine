@@ -251,6 +251,12 @@ func renderSeccomp() string {
 	fmt.Fprintf(&b, "- **`socketpair`** is allowed only for `AF_UNIX` with type `SOCK_STREAM` or `SOCK_SEQPACKET` and the same two flags, under every policy. Anything else returns `EPERM`, datagram pairs included: either end of one could address any datagram socket on the machine by path.\n")
 	fmt.Fprintf(&b, "- **`%s`** return `EPERM` under every policy except one that sets `Policy.GPU`, so a worker cannot give a socket a name or start listening on one. The NVIDIA library names a socket of its own and listens on it while starting, and fails if it cannot.\n", strings.Join(socketServerDenied, "`** and **`"))
 	fmt.Fprintf(&b, "- **`%s`** with `Policy.GPU` and no `Policy.ProxySocket`: returns `EPERM`, so the socket that policy allows cannot be connected to anything, on any kernel.\n", strings.Join(gpuSocketDenied, "`**, **`"))
+	fmt.Fprintf(&b, "- **Filesystem metadata mutation** (the group below) is denied outright unless the policy sets `Policy.AllowMetadata`. Then these are not filtered: `%s`. The stage has first made every mount read-only but the writable paths (section 8), so the kernel refuses them everywhere else. `truncate` is not among them; `openat2` is released as well if the policy also sets `Policy.AllowTruncate`.\n", strings.Join(metadataLeftToMounts, "`, `"))
+	var modeCalls []string
+	for _, c := range chmodModeArg {
+		modeCalls = append(modeCalls, "`"+c.name+"`")
+	}
+	fmt.Fprintf(&b, "- With `Policy.AllowMetadata`, %s still return `EPERM` for a mode with a set-ID bit (`%#o`, `S_ISUID` and `S_ISGID`).\n", strings.Join(modeCalls, ", "), modeSetIDBits)
 	b.WriteString("- **Denied with `EPERM`:**\n")
 	for _, g := range deniedGroups {
 		calls := make([]string, len(g.Calls))
