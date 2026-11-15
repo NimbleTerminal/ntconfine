@@ -58,6 +58,7 @@ type Support struct {
 	Available   bool
 	Mechanism   Mechanism
 	LandlockABI int    // 3..10 on Linux when Available (capped at the highest ABI this package handles); 0 elsewhere
+	ProxySocket bool   // true when Policy.ProxySocket can be enforced here (Landlock ABI >= 9, or macOS)
 	Deprecated  bool   // true on macOS: Apple deprecated sandbox-exec
 	Detail      string // human-readable summary of enforcement and caveats
 }
@@ -77,7 +78,26 @@ type Policy struct {
 	MaxAddressSpace uint64 `json:"max_address_space,omitempty"`
 	MaxOpenFiles    uint64 `json:"max_open_files,omitempty"`
 	MaxProcesses    uint64 `json:"max_processes,omitempty"`
+	// ProxySocket, when set, is the one network destination the worker may
+	// reach: a Unix domain stream socket that the host owns and listens on.
+	// The worker may connect to that socket and to nothing else. Every
+	// other Unix socket, all TCP and UDP, listening and binding stay denied.
+	// What the worker can reach through the socket is then entirely up to
+	// the host process serving it, which is where an allowlist and any
+	// credentials belong.
+	//
+	// The path must be clean and absolute, at most MaxProxySocketPathBytes
+	// long, and outside every WritePaths entry. The socket must exist when
+	// the worker starts. Enforcement needs Landlock ABI 9 (Linux 7.1) or
+	// macOS; see Support.ProxySocket. Where it cannot be enforced the
+	// worker does not start, unless AllowUnsandboxed is set.
+	ProxySocket string `json:"proxy_socket,omitempty"`
 }
+
+// MaxProxySocketPathBytes is the longest Policy.ProxySocket path accepted. A
+// Unix socket address holds 104 bytes on macOS and 108 on Linux, including
+// the terminating NUL; this is the limit that works on both.
+const MaxProxySocketPathBytes = 103
 
 // ValidateCleanAbsPath checks that path is a non-empty, absolute, valid UTF-8
 // filesystem path with no C0/C1 control characters or DEL, and that it is
@@ -119,6 +139,21 @@ func (p Policy) Validate() error {
 			}
 			if err := ValidateCleanAbsPath(path); err != nil {
 				return err
+			}
+		}
+	}
+	if p.ProxySocket != "" {
+		if err := ValidateCleanAbsPath(p.ProxySocket); err != nil {
+			return err
+		}
+		if len(p.ProxySocket) > MaxProxySocketPathBytes {
+			return fmt.Errorf("ntconfine: proxy socket path is %d bytes (max %d)", len(p.ProxySocket), MaxProxySocketPathBytes)
+		}
+		// A worker that can write where the socket lives could replace it
+		// with one of its own, and the host would lose control of the far end.
+		for _, w := range p.WritePaths {
+			if p.ProxySocket == w || strings.HasPrefix(p.ProxySocket, strings.TrimSuffix(w, "/")+"/") {
+				return fmt.Errorf("ntconfine: proxy socket %q is inside the writable path %q", p.ProxySocket, w)
 			}
 		}
 	}

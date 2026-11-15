@@ -3,6 +3,8 @@
 
 package ntconfine
 
+import "strings"
+
 // renderMacOSProfile renders the exact Seatbelt profile HelperPolicy emits for
 // a fixed example policy. The example paths do not exist, so the output does
 // not depend on the machine: HelperPolicy emits a path it cannot stat as a
@@ -13,5 +15,8 @@ func renderMacOSProfile() *string {
 		WritePaths: []string{"/opt/ntconfine-example/output"},
 		ExecPaths:  []string{"/opt/ntconfine-example/worker"},
 	}
-	return ptr("```scheme\n" + HelperPolicy(pol) + "```\n")
+	base := HelperPolicy(pol)
+	pol.ProxySocket = "/opt/ntconfine-example/proxy.sock"
+	added := strings.TrimPrefix(HelperPolicy(pol), base)
+	return ptr("```scheme\n" + base + "```\n\nWith `Policy.ProxySocket` set to `/opt/ntconfine-example/proxy.sock`, exactly this is added after the last line:\n\n```scheme\n" + added + "```\n")
 }

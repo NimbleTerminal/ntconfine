@@ -138,6 +138,7 @@ func renderLimits() string {
 		{"Total length of all `Policy` paths", formatBytes(confine.MaxPolicyPathBytes), "`confine.MaxPolicyPathBytes`"},
 		{"Encoded `StageSpec`", formatBytes(confine.MaxSpecBytes), "`confine.MaxSpecBytes`"},
 		{"Captured worker `stderr`", formatBytes(confine.MaxStderrBytes), "`confine.MaxStderrBytes`"},
+		{"`Policy.ProxySocket` path", fmt.Sprint(confine.MaxProxySocketPathBytes) + " bytes", "`confine.MaxProxySocketPathBytes`"},
 		{"Linux `RLIMIT_NOFILE` default", fmt.Sprint(defaultMaxOpenFiles), "`Policy.MaxOpenFiles`"},
 		{"Linux `RLIMIT_AS` default", formatBytes(defaultMaxAddressSpace), "`Policy.MaxAddressSpace`"},
 		{"Linux `RLIMIT_NPROC` default", fmt.Sprint(defaultMaxProcesses), "`Policy.MaxProcesses`"},
@@ -178,9 +179,11 @@ func renderLandlock() string {
 		{"`Policy.WritePaths`", accessWritePath},
 		{"`Policy.ExecPaths` and the worker binary", accessExecPath},
 		{"`/dev/null`", accessDevNull},
+		{"the `Policy.ProxySocket` socket file", accessProxySocket},
 	} {
 		fmt.Fprintf(&b, "| %s | %s |\n", row.on, bitNames(fs, landlockFSNames, row.mask))
 	}
+	fmt.Fprintf(&b, "\n`Policy.ProxySocket` needs Landlock ABI %d (Linux %s), the first that mediates connecting to a pathname Unix socket. On an older kernel a policy that sets it is refused.\n", resolveUnixMinABI, resolveUnixMinKernel)
 	fmt.Fprintf(&b, "\nA path that is a file rather than a directory receives only the rights above that are also in: %s.\n\n", bitNames(fs, landlockFSNames, accessFileMask))
 
 	b.WriteString("Every filesystem right the kernel's ABI supports is handled, so anything not granted above is denied:\n\n")
@@ -231,6 +234,8 @@ func renderSeccomp() string {
 	}
 	fmt.Fprintf(&b, "- **`ioctl`** returns `EPERM` for these request codes: %s.\n", strings.Join(codes, ", "))
 	b.WriteString("- **`tgkill`** and **`tkill`** return `EPERM` unless their first argument is the worker's own PID.\n")
+	fmt.Fprintf(&b, "- **`socket`** is denied outright (below) unless the policy sets `Policy.ProxySocket`. Then it is allowed only for domain `AF_UNIX` (`%d`) with type `SOCK_STREAM` (`%d`), alone or with `SOCK_NONBLOCK` (`%#x`) and `SOCK_CLOEXEC` (`%#x`); any other domain, type or flag returns `EPERM`.\n",
+		afUnix, sockStream, uint32(sockNonblock), uint32(sockCloexec))
 	b.WriteString("- **Denied with `EPERM`:**\n")
 	for _, g := range deniedGroups {
 		calls := make([]string, len(g.Calls))

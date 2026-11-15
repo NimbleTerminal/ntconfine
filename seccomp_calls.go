@@ -3,7 +3,10 @@
 
 package ntconfine
 
-import "fmt"
+import (
+	"fmt"
+	"slices"
+)
 
 // This file is the single source of truth for the Linux seccomp deny list. It
 // has no build constraint so every platform can check it and render it into
@@ -187,15 +190,28 @@ const (
 
 // buildSeccompProgram compiles the stage filter for goarch from deniedGroups
 // and the argument-inspected syscalls above.
-func buildSeccompProgram(goarch string, arch, selfPID uint32) ([]sockFilter, error) {
+// buildSeccompProgram builds the stage filter for goarch. With
+// allowUnixStream false, socket(2) is denied outright. With it true, which
+// is the case only for a policy with a proxy socket, Unix stream sockets may
+// be created and nothing else.
+func buildSeccompProgram(goarch string, arch, selfPID uint32, allowUnixStream bool) ([]sockFilter, error) {
 	denied, err := deniedSyscalls(goarch)
 	if err != nil {
 		return nil, err
+	}
+	unixSocketNR := uint32(noSyscall)
+	if allowUnixStream {
+		nr, ok, err := syscallNR(goarch, "socket")
+		if err != nil || !ok {
+			return nil, fmt.Errorf("ntconfine: socket syscall number unavailable for %s: %v", goarch, err)
+		}
+		denied = slices.DeleteFunc(denied, func(d uintptr) bool { return d == nr })
+		unixSocketNR = uint32(nr)
 	}
 	f, err := argFilteredSyscalls(goarch)
 	if err != nil {
 		return nil, err
 	}
 	return compileSeccompProgram(denied, f.clone, f.clone3, f.open, f.openat, f.ioctl, f.tgkill, f.tkill,
-		arch, selfPID, linuxEPERM, linuxENOSYS), nil
+		unixSocketNR, arch, selfPID, linuxEPERM, linuxENOSYS), nil
 }

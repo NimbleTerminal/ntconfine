@@ -15,7 +15,7 @@ var seccompArches = map[string]uint32{"amd64": auditArchX8664, "arm64": auditArc
 func TestStageSeccompProgramDeniesEveryListedSyscall(t *testing.T) {
 	const selfPID = 4242
 	for goarch, audit := range seccompArches {
-		prog, err := buildSeccompProgram(goarch, audit, selfPID)
+		prog, err := buildSeccompProgram(goarch, audit, selfPID, false)
 		if err != nil {
 			t.Fatalf("%s: %v", goarch, err)
 		}
@@ -49,6 +49,146 @@ func TestStageSeccompProgramDeniesEveryListedSyscall(t *testing.T) {
 			if got := evalSeccompBPF(t, prog, nr, audit, 0, 0, 0, 0); got != seccompRetAllow {
 				t.Errorf("%s: syscall %d = %#x, want allow", goarch, nr, got)
 			}
+		}
+	}
+}
+
+// Socket domains and types, by their Linux numbers.
+const (
+	testAFInet    = 2
+	testAFInet6   = 10
+	testAFNetlink = 16
+	testAFPacket  = 17
+	testAFAlg     = 38
+	testAFVsock   = 40
+	testSockDgram = 2
+	testSockRaw   = 3
+	testSockSeq   = 5
+)
+
+// Without a proxy socket, no socket of any kind can be created.
+func TestDefaultFilterDeniesEverySocket(t *testing.T) {
+	for goarch, audit := range seccompArches {
+		prog, err := buildSeccompProgram(goarch, audit, 4242, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		socketNR, _, _ := syscallNR(goarch, "socket")
+		for _, domain := range []uint32{afUnix, testAFInet, testAFInet6, testAFNetlink} {
+			for _, typ := range []uint32{sockStream, sockStream | sockCloexec, testSockDgram} {
+				if got := evalSeccompBPF(t, prog, uint32(socketNR), audit, domain, 0, typ, 0); got != seccompRetErrno|linuxEPERM {
+					t.Errorf("%s: socket(%d, %#x) = %#x, want EPERM", goarch, domain, typ, got)
+				}
+			}
+		}
+	}
+}
+
+// With a proxy socket, exactly one kind of socket can be created: a Unix
+// stream socket. Which address it may connect to is Landlock's decision, not
+// this filter's; here the point is that nothing but AF_UNIX SOCK_STREAM
+// exists to connect with.
+func TestProxySocketFilterAllowsOnlyUnixStreamSockets(t *testing.T) {
+	for goarch, audit := range seccompArches {
+		prog, err := buildSeccompProgram(goarch, audit, 4242, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nr, _, _ := syscallNR(goarch, "socket")
+		socket := func(domain, typ uint32) uint32 {
+			return evalSeccompBPF(t, prog, uint32(nr), audit, domain, 0, typ, 0)
+		}
+		for _, typ := range []uint32{sockStream, sockStream | sockNonblock, sockStream | sockCloexec, sockStream | sockNonblock | sockCloexec} {
+			if got := socket(afUnix, typ); got != seccompRetAllow {
+				t.Errorf("%s: socket(AF_UNIX, %#x) = %#x, want allow", goarch, typ, got)
+			}
+		}
+		for _, domain := range []uint32{0, testAFInet, testAFInet6, testAFNetlink, testAFPacket, testAFAlg, testAFVsock, 31, 44, 0xffffffff} {
+			for _, typ := range []uint32{sockStream, sockStream | sockCloexec, testSockDgram, testSockRaw} {
+				if got := socket(domain, typ); got != seccompRetErrno|linuxEPERM {
+					t.Errorf("%s: socket(domain %d, %#x) = %#x, want EPERM", goarch, domain, typ, got)
+				}
+			}
+		}
+		// A Unix socket of any other type, or with an unknown flag bit, is refused.
+		for _, typ := range []uint32{0, testSockDgram, testSockRaw, testSockSeq, testSockDgram | sockCloexec, testSockSeq | sockNonblock,
+			sockStream | 0x4000, sockStream | 0x10, sockStream | 0x80000000, 0x801 | 0x1000} {
+			if got := socket(afUnix, typ); got != seccompRetErrno|linuxEPERM {
+				t.Errorf("%s: socket(AF_UNIX, %#x) = %#x, want EPERM", goarch, typ, got)
+			}
+		}
+	}
+}
+
+// Allowing Unix stream sockets must change the verdict for socket(2) and for
+// nothing else. Every other syscall, with a spread of arguments that reach
+// each argument-inspecting block, gets the same answer from both filters.
+func TestProxySocketFilterChangesNothingButSocket(t *testing.T) {
+	args := [][4]uint32{
+		{0, 0, 0, 0},
+		{afUnix, 0, sockStream, 0},
+		{cloneNewMask, 0, oTruncMask, oTruncMask},
+		{0x40000000, 0, ioctlTiocsti, 0x200},
+		{4242, 0, ioctlFsSetFlags64, 0},
+		{9999, 0, ioctlFsSetXattr, 0},
+		{4242, 1, 0, 0},
+		{0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff},
+	}
+	for goarch, audit := range seccompArches {
+		closed, err := buildSeccompProgram(goarch, audit, 4242, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		open, err := buildSeccompProgram(goarch, audit, 4242, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		socketNR, _, _ := syscallNR(goarch, "socket")
+		compared := 0
+		for nr := uint32(0); nr < 600; nr++ {
+			if nr == uint32(socketNR) {
+				continue
+			}
+			for _, a := range args {
+				want := evalSeccompBPF(t, closed, nr, audit, a[0], a[1], a[2], a[3])
+				got := evalSeccompBPF(t, open, nr, audit, a[0], a[1], a[2], a[3])
+				if got != want {
+					t.Fatalf("%s: syscall %d args %v: %#x with a proxy socket, %#x without", goarch, nr, a, got, want)
+				}
+				compared++
+			}
+		}
+		if compared < 4000 {
+			t.Fatalf("only %d cases compared", compared)
+		}
+		// Spot checks that the comparison above reached blocks that deny:
+		// an identical pair of "allow" verdicts would prove nothing.
+		for name, c := range map[string]struct {
+			call string
+			a    [4]uint32
+			want uint32
+		}{
+			"io_uring stays denied":       {"io_uring_setup", args[0], seccompRetErrno | linuxEPERM},
+			"openat with O_TRUNC":         {"openat", [4]uint32{0, 0, 0, oTruncMask}, seccompRetErrno | linuxEPERM},
+			"clone with a new namespace":  {"clone", [4]uint32{cloneNewMask, 0, 0, 0}, seccompRetErrno | linuxEPERM},
+			"ioctl TIOCSTI":               {"ioctl", [4]uint32{0, 0, ioctlTiocsti, 0}, seccompRetErrno | linuxEPERM},
+			"tgkill of another process":   {"tgkill", [4]uint32{9999, 0, 0, 0}, seccompRetErrno | linuxEPERM},
+			"unshare stays denied":        {"unshare", args[0], seccompRetErrno | linuxEPERM},
+			"clone3 still answers ENOSYS": {"clone3", args[0], seccompRetErrno | linuxENOSYS},
+			"tgkill of itself":            {"tgkill", [4]uint32{4242, 0, 0, 0}, seccompRetAllow},
+		} {
+			nr, _, _ := syscallNR(goarch, c.call)
+			if got := evalSeccompBPF(t, open, uint32(nr), audit, c.a[0], c.a[1], c.a[2], c.a[3]); got != c.want {
+				t.Errorf("%s: %s = %#x, want %#x", goarch, name, got, c.want)
+			}
+		}
+		// A call from another architecture is still killed before anything else.
+		other := auditArchX8664
+		if audit == auditArchX8664 {
+			other = auditArchAArch64
+		}
+		if got := evalSeccompBPF(t, open, uint32(socketNR), uint32(other), afUnix, 0, sockStream, 0); got != seccompRetKill {
+			t.Errorf("%s: socket from a foreign architecture = %#x, want kill", goarch, got)
 		}
 	}
 }

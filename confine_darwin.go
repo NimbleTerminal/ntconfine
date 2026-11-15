@@ -52,10 +52,11 @@ func socketpairCloexec() ([2]int, error) {
 func Probe() Support {
 	if Available() {
 		return Support{
-			Available:  true,
-			Mechanism:  MechanismSandboxExec,
-			Deprecated: true,
-			Detail:     "macOS /usr/bin/sandbox-exec (deprecated by Apple; denies network, mach-lookup, /dev/tty, /Users, /private/etc, and unlisted paths)",
+			Available:   true,
+			Mechanism:   MechanismSandboxExec,
+			ProxySocket: true,
+			Deprecated:  true,
+			Detail:      "macOS /usr/bin/sandbox-exec (deprecated by Apple; denies network, mach-lookup, /dev/tty, /Users, /private/etc, and unlisted paths)",
 		}
 	}
 	return Support{
@@ -203,7 +204,34 @@ func HelperPolicy(pol Policy) string {
 	// parent directory in ReadPaths or WritePaths.
 	w("(deny file-read* file-write* (literal \"/dev/tty\"))")
 	w("(deny network*)")
+	if pol.ProxySocket != "" {
+		// The one exception to the line above, and it must come after it:
+		// connecting out to this single Unix socket. Nothing else about the
+		// network opens up: no other Unix socket, no TCP or UDP, no binding
+		// or listening. The profile matches the socket's real path, so the
+		// directory is resolved; the socket itself is never followed.
+		w("(allow network-outbound (remote unix-socket (path-literal %s)))", q(resolveProxySocket(pol.ProxySocket)))
+	}
 	return b.String()
+}
+
+// resolveProxySocket returns path with the symlinks in its directory
+// resolved (on macOS /tmp and /var are symlinks into /private), leaving the
+// final element as given. Where part of the directory does not exist yet,
+// the part that does is resolved and the rest kept as written.
+func resolveProxySocket(path string) string {
+	path = filepath.Clean(path)
+	dir, rest := filepath.Dir(path), filepath.Base(path)
+	for {
+		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+			return filepath.Join(resolved, rest)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return path
+		}
+		dir, rest = parent, filepath.Join(filepath.Base(dir), rest)
+	}
 }
 
 var sharedProfileDir = sync.OnceValues(func() (string, error) {

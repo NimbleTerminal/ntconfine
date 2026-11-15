@@ -16,7 +16,9 @@ It is the OS-confinement foundation underneath
 Nimble Terminal stack, giving applications a narrow, dependency-free way to run
 risky media and document parsers (`libmpv`, `ffmpeg`, PDF, SVG, font, and image
 decoders) in a separate process that cannot read `$HOME` or `/etc`, open network
-sockets, touch the controlling terminal, or signal the host. While `ntmediabox`
+sockets, touch the controlling terminal, or signal the host. (A policy may name one
+host-owned Unix socket as the worker's only way out; see `Policy.ProxySocket` in
+[`SECURITY.md`](./SECURITY.md).) While `ntmediabox`
 layers bounds-checked media and rendering protocols on top, `ntconfine` knows
 nothing about media or frames: it confines the process, wires up `fd 3` (or
 pipes on Windows) and a bounded stderr buffer, and leaves the wire protocol to

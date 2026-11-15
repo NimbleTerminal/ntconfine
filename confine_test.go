@@ -56,6 +56,10 @@ func TestMain(m *testing.M) {
 		_ = conn.Close()
 		os.Exit(0)
 	}
+	if len(os.Args) >= 2 && os.Args[1] == proxySocketMarker {
+		proxySocketWorker(os.Args[2:])
+		os.Exit(0)
+	}
 	if len(os.Args) >= 2 && strings.Contains(os.Args[1], probeMarker) {
 		var singleFile, siblingFile string
 		if len(os.Args) >= 4 {
@@ -543,7 +547,7 @@ func TestSeccompBPFSimulator(t *testing.T) {
 		enosysCode = 38
 	)
 	denied := []uintptr{nrKill, nrUnshare}
-	prog := compileSeccompProgram(denied, nrClone, nrClone3, nrOpen, nrOpenat, nrIoctl, nrTgkill, nrTkill, auditArchX8664, selfPID, epermCode, enosysCode)
+	prog := compileSeccompProgram(denied, nrClone, nrClone3, nrOpen, nrOpenat, nrIoctl, nrTgkill, nrTkill, noSyscall, auditArchX8664, selfPID, epermCode, enosysCode)
 	wantEperm := uint32(seccompRetErrno | epermCode)
 	wantEnosys := uint32(seccompRetErrno | enosysCode)
 

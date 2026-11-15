@@ -4,6 +4,7 @@
 package confine
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -154,4 +155,56 @@ func FuzzDecodeStageSpec(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestPolicyValidateProxySocket(t *testing.T) {
+	base := Policy{ExecPaths: []string{"/usr/bin/true"}, WritePaths: []string{"/work"}}
+	with := func(sock string) Policy {
+		p := base
+		p.ProxySocket = sock
+		return p
+	}
+	longest := "/" + strings.Repeat("s", MaxProxySocketPathBytes-1)
+	for _, ok := range []string{"", "/run/ntb/proxy.sock", "/workshop/proxy.sock", longest} {
+		if err := with(ok).Validate(); err != nil {
+			t.Errorf("Validate(proxy socket %q) = %v", ok, err)
+		}
+	}
+	for name, bad := range map[string]string{
+		"relative":                "run/proxy.sock",
+		"not clean":               "/run/../run/proxy.sock",
+		"trailing slash":          "/run/proxy.sock/",
+		"control character":       "/run/pro\nxy.sock",
+		"one byte too long":       longest + "s",
+		"inside a writable path":  "/work/proxy.sock",
+		"deep in a writable path": "/work/a/b/proxy.sock",
+		"is a writable path":      "/work",
+	} {
+		if err := with(bad).Validate(); err == nil {
+			t.Errorf("%s: Validate accepted proxy socket %q", name, bad)
+		}
+	}
+	// A worker that may write everywhere may write where any socket lives.
+	everywhere := Policy{ExecPaths: []string{"/usr/bin/true"}, WritePaths: []string{"/"}, ProxySocket: "/run/ntb/proxy.sock"}
+	if err := everywhere.Validate(); err == nil {
+		t.Error("Validate accepted a proxy socket when the root is writable")
+	}
+	// The field travels in the stage spec under a stable name.
+	raw, err := json.Marshal(with("/run/ntb/proxy.sock"))
+	if err != nil || !strings.Contains(string(raw), `"proxy_socket":"/run/ntb/proxy.sock"`) {
+		t.Errorf("policy JSON = %s (err %v)", raw, err)
+	}
+	enc, err := EncodeStageSpec(StageSpec{Policy: with("/run/ntb/proxy.sock"), WorkerPath: "/usr/bin/true"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := DecodeStageSpec(enc)
+	if err != nil || spec.Policy.ProxySocket != "/run/ntb/proxy.sock" {
+		t.Errorf("decoded proxy socket = %q, %v", spec.Policy.ProxySocket, err)
+	}
+	// A policy without the field does not mention it, and means no network.
+	raw, _ = json.Marshal(base)
+	if strings.Contains(string(raw), "proxy_socket") {
+		t.Errorf("a policy without a proxy socket mentions one: %s", raw)
+	}
 }

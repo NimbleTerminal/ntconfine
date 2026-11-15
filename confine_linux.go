@@ -87,6 +87,7 @@ func Probe() Support {
 			Available:   true,
 			Mechanism:   MechanismLandlock,
 			LandlockABI: capped,
+			ProxySocket: capped >= resolveUnixMinABI,
 			Deprecated:  false,
 			Detail:      detail,
 		}
@@ -205,6 +206,33 @@ func (r *ruleset) add(path string, access uint64) error {
 	_, _, errno := syscall.Syscall6(sysLandlockAddRule, uintptr(r.fd), landlockRulePathBeneath, uintptr(unsafe.Pointer(&attr)), 0, 0, 0)
 	if errno != 0 {
 		return fmt.Errorf("landlock add %s: %w", path, errno)
+	}
+	return nil
+}
+
+// addProxySocket grants connecting to the one Unix socket at path. Unlike
+// add, a missing path is an error: a policy that names a proxy socket and
+// then silently runs without it would look enforced and reach nothing.
+func (r *ruleset) addProxySocket(path string) error {
+	if r.mask&accessResolveUnix == 0 {
+		return fmt.Errorf("%w: a proxy socket needs Landlock ABI %d (Linux %s)", ErrUnavailable, resolveUnixMinABI, resolveUnixMinKernel)
+	}
+	fd, err := syscall.Open(path, oPath|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return fmt.Errorf("landlock open proxy socket %s: %w", path, err)
+	}
+	defer func() { _ = syscall.Close(fd) }()
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return err
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFSOCK {
+		return fmt.Errorf("ntconfine: proxy socket %s is not a socket", path)
+	}
+	attr := pathBeneathAttr{allowedAccess: accessProxySocket, parentFD: int32(fd)}
+	_, _, errno := syscall.Syscall6(sysLandlockAddRule, uintptr(r.fd), landlockRulePathBeneath, uintptr(unsafe.Pointer(&attr)), 0, 0, 0)
+	if errno != 0 {
+		return fmt.Errorf("landlock add proxy socket %s: %w", path, errno)
 	}
 	return nil
 }
@@ -444,13 +472,21 @@ func RunStagePolicy(pol Policy, workerPath string, workerArgs []string) error {
 	if err := r.add("/dev/null", accessDevNull); err != nil {
 		return err
 	}
+	if pol.ProxySocket != "" {
+		if err := r.addProxySocket(pol.ProxySocket); err != nil {
+			return err
+		}
+	}
 	if err := r.restrict(); err != nil {
 		return err
 	}
 	// Once restrict() succeeds, NO_NEW_PRIVS and the Landlock domain are
 	// irreversible on all threads. Never return to an in-process caller in a
 	// half-confined state without the seccomp filter.
-	if err := denySyscalls(); err != nil {
+	// socket(2) stays denied outright unless the policy names a proxy
+	// socket, in which case only Unix stream sockets can be created and the
+	// Landlock rule above decides which one can be reached.
+	if err := denySyscalls(pol.ProxySocket != ""); err != nil {
 		fmt.Fprintln(os.Stderr, "ntconfine:", err)
 		os.Exit(1)
 	}

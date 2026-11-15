@@ -44,6 +44,13 @@ const (
 
 	x32Bit = 0x40000000
 
+	// socket(2) arguments accepted when a proxy socket is allowed: domain
+	// AF_UNIX and type SOCK_STREAM, alone or with the two creation flags.
+	afUnix       = 1
+	sockStream   = 1
+	sockNonblock = 0x800   // SOCK_NONBLOCK on x86_64 and arm64
+	sockCloexec  = 0x80000 // SOCK_CLOEXEC on x86_64 and arm64
+
 	auditArchX8664   = 0xc000003e
 	auditArchAArch64 = 0xc00000b7
 )
@@ -55,7 +62,34 @@ type sockFilter struct {
 	K    uint32
 }
 
-func compileSeccompProgram(calls []uintptr, cloneNR, clone3NR, openNR, openatNR, ioctlNR, tgkillNR, tkillNR, arch, selfPID, epermErrno, enosysErrno uint32) []sockFilter {
+// unixStreamSocketFilter is the block that replaces the flat denial of
+// socket(2) when a proxy socket is allowed. It permits exactly
+// socket(AF_UNIX, SOCK_STREAM [|SOCK_NONBLOCK] [|SOCK_CLOEXEC], any) and
+// answers every other domain or type with EPERM: no TCP, UDP, raw, netlink,
+// packet or vsock socket can be created, and no Unix datagram socket either.
+// Which Unix socket may then be connected to is Landlock's job
+// (LANDLOCK_ACCESS_FS_RESOLVE_UNIX plus the abstract-socket scope); this
+// filter cannot see a socket address.
+func unixStreamSocketFilter(socketNR, eperm uint32) []sockFilter {
+	return []sockFilter{
+		{Code: bpfJMP | bpfJEQ | bpfK, JT: 0, JF: 9, K: socketNR}, // not socket(2): skip the block
+		{Code: bpfLD | bpfW | bpfABS, K: seccompOffArg0Lo},        // domain
+		{Code: bpfJMP | bpfJEQ | bpfK, JT: 0, JF: 5, K: afUnix},
+		{Code: bpfLD | bpfW | bpfABS, K: seccompOffArg1Lo}, // type and flags
+		{Code: bpfJMP | bpfJEQ | bpfK, JT: 4, JF: 0, K: sockStream},
+		{Code: bpfJMP | bpfJEQ | bpfK, JT: 3, JF: 0, K: sockStream | sockNonblock},
+		{Code: bpfJMP | bpfJEQ | bpfK, JT: 2, JF: 0, K: sockStream | sockCloexec},
+		{Code: bpfJMP | bpfJEQ | bpfK, JT: 1, JF: 0, K: sockStream | sockNonblock | sockCloexec},
+		{Code: bpfRET | bpfK, K: eperm},
+		{Code: bpfRET | bpfK, K: seccompRetAllow},
+	}
+}
+
+// compileSeccompProgram builds the stage filter. unixSocketNR is noSyscall
+// for the default policy, in which socket(2) is one of calls and is denied
+// outright; otherwise it is the socket(2) number, calls must not contain it,
+// and only Unix stream sockets may be created.
+func compileSeccompProgram(calls []uintptr, cloneNR, clone3NR, openNR, openatNR, ioctlNR, tgkillNR, tkillNR, unixSocketNR, arch, selfPID, epermErrno, enosysErrno uint32) []sockFilter {
 	eperm := seccompRetErrno | (epermErrno & 0xffff)
 	enosys := seccompRetErrno | (enosysErrno & 0xffff)
 	prog := []sockFilter{
@@ -77,6 +111,9 @@ func compileSeccompProgram(calls []uintptr, cloneNR, clone3NR, openNR, openatNR,
 			sockFilter{Code: bpfJMP | bpfJEQ | bpfK, JF: 1, K: uint32(nr)},
 			sockFilter{Code: bpfRET | bpfK, K: eperm},
 		)
+	}
+	if unixSocketNR != noSyscall {
+		prog = append(prog, unixStreamSocketFilter(unixSocketNR, eperm)...)
 	}
 	// Block open(2) and openat(2) with O_TRUNC. Landlock ABI >= 3 (the minimum
 	// accepted) already enforces LANDLOCK_ACCESS_FS_TRUNCATE; this is kept as a

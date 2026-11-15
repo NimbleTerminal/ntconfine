@@ -24,7 +24,7 @@ untrusted queries).
 | Memory corruption, parser bugs, or logic flaws inside the worker or its native libraries (`libmpv`, `ffmpeg`, PDFium, image/font decoders) | Running **untrusted or adversarial binaries** (`Policy.ExecPaths` must contain trusted local executables) |
 | Arbitrary file reads (`$HOME`, `~/.ssh`, `/etc`, credential stores) or directory enumeration outside `Policy.ReadPaths` / `Policy.ExecPaths` | **Kernel exploits** (the worker shares the host OS kernel) |
 | File creation, modification, truncation, chmod/chown/xattr/chattr on readable files (unless under `Policy.WritePaths`) | **Speculative execution / CPU side channels** across processes on the same core |
-| Outbound or inbound network connections (`socket`, TCP/UDP, Unix domain sockets) | **Hard kernel RSS/VM enforcement on macOS** (Darwin ignores `setrlimit(RLIMIT_AS)`; macOS hosts must enforce per-request deadlines and payload caps in their IPC protocol) |
+| Outbound or inbound network connections (`socket`, TCP/UDP, Unix domain sockets), except the one host-owned socket a policy may name in `Policy.ProxySocket` (section 5) | **Hard kernel RSS/VM enforcement on macOS** (Darwin ignores `setrlimit(RLIMIT_AS)`; macOS hosts must enforce per-request deadlines and payload caps in their IPC protocol) |
 | Terminal escape injection via `/dev/tty` or raw worker `stderr` | |
 | Cross-process signaling (`kill`, `tgkill`, `pidfd_send_signal`) or host FD/memory theft (`pidfd_getfd`, `process_vm_readv`, `ptrace`) | |
 
@@ -67,6 +67,7 @@ executables:
 | Total length of all `Policy` paths | 32 KiB | `confine.MaxPolicyPathBytes` |
 | Encoded `StageSpec` | 1 MiB | `confine.MaxSpecBytes` |
 | Captured worker `stderr` | 64 KiB | `confine.MaxStderrBytes` |
+| `Policy.ProxySocket` path | 103 bytes | `confine.MaxProxySocketPathBytes` |
 | Linux `RLIMIT_NOFILE` default | 1024 | `Policy.MaxOpenFiles` |
 | Linux `RLIMIT_AS` default | 16 GiB | `Policy.MaxAddressSpace` |
 | Linux `RLIMIT_NPROC` default | 4096 | `Policy.MaxProcesses` |
@@ -125,6 +126,9 @@ threads before loading any worker libraries or executing worker code.
 | `Policy.WritePaths` | `LANDLOCK_ACCESS_FS_WRITE_FILE`, `LANDLOCK_ACCESS_FS_READ_FILE`, `LANDLOCK_ACCESS_FS_READ_DIR`, `LANDLOCK_ACCESS_FS_REMOVE_DIR`, `LANDLOCK_ACCESS_FS_REMOVE_FILE`, `LANDLOCK_ACCESS_FS_MAKE_DIR`, `LANDLOCK_ACCESS_FS_MAKE_REG`, `LANDLOCK_ACCESS_FS_MAKE_SYM`, `LANDLOCK_ACCESS_FS_REFER`, `LANDLOCK_ACCESS_FS_TRUNCATE` |
 | `Policy.ExecPaths` and the worker binary | `LANDLOCK_ACCESS_FS_EXECUTE`, `LANDLOCK_ACCESS_FS_READ_FILE`, `LANDLOCK_ACCESS_FS_READ_DIR` |
 | `/dev/null` | `LANDLOCK_ACCESS_FS_WRITE_FILE`, `LANDLOCK_ACCESS_FS_READ_FILE`, `LANDLOCK_ACCESS_FS_TRUNCATE` |
+| the `Policy.ProxySocket` socket file | `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` |
+
+`Policy.ProxySocket` needs Landlock ABI 9 (Linux 7.1), the first that mediates connecting to a pathname Unix socket. On an older kernel a policy that sets it is refused.
 
 A path that is a file rather than a directory receives only the rights above that are also in: `LANDLOCK_ACCESS_FS_EXECUTE`, `LANDLOCK_ACCESS_FS_WRITE_FILE`, `LANDLOCK_ACCESS_FS_READ_FILE`, `LANDLOCK_ACCESS_FS_TRUNCATE`, `LANDLOCK_ACCESS_FS_IOCTL_DEV`.
 
@@ -156,6 +160,7 @@ Network and IPC rights are handled with no allow rules, so they are denied outri
 - **`open`** and **`openat`** return `EPERM` if `O_TRUNC` (`0x200`) is set.
 - **`ioctl`** returns `EPERM` for these request codes: `FS_IOC_SETFLAGS` (`0x40086602`), `FS_IOC32_SETFLAGS` (`0x40046602`), `FS_IOC_FSSETXATTR` (`0x401c5820`), `TIOCSTI` (`0x5412`).
 - **`tgkill`** and **`tkill`** return `EPERM` unless their first argument is the worker's own PID.
+- **`socket`** is denied outright (below) unless the policy sets `Policy.ProxySocket`. Then it is allowed only for domain `AF_UNIX` (`1`) with type `SOCK_STREAM` (`1`), alone or with `SOCK_NONBLOCK` (`0x800`) and `SOCK_CLOEXEC` (`0x80000`); any other domain, type or flag returns `EPERM`.
 - **Denied with `EPERM`:**
   - **Network and IPC:** `socket`, `openat2`.
   - **Cross-process signals and FD/memory inspection:** `kill`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `pidfd_send_signal`, `pidfd_open`, `pidfd_getfd`, `process_vm_readv`, `process_vm_writev`, `process_madvise`, `ptrace`, `kcmp`.
@@ -230,11 +235,79 @@ a directory is emitted as `(subpath ...)` where this example shows `(literal ...
 (deny file-read* file-write* (literal "/dev/tty"))
 (deny network*)
 ```
+
+With `Policy.ProxySocket` set to `/opt/ntconfine-example/proxy.sock`, exactly this is added after the last line:
+
+```scheme
+(allow network-outbound (remote unix-socket (path-literal "/opt/ntconfine-example/proxy.sock")))
+```
 <!-- END GENERATED:macos-profile -->
 
 ---
 
-## 5. Descriptor, Environment & Lifecycle Hygiene
+## 5. Proxy Socket: the One Opt-In Network Exception
+
+By default a worker has no network of any kind. `Policy.ProxySocket` is the single,
+opt-in exception: it names one Unix domain stream socket that **the host process owns and
+listens on**, and the worker may connect to that socket and to nothing else.
+
+What this is for: a worker that must reach a service (a model API, a package index) without
+being given the network. The host serves the socket and decides what passes through it.
+An allowlist, rate limits, and credentials all live in the host; the worker never holds a
+key and cannot name a destination the host does not forward.
+
+### What stays denied with a proxy socket set
+
+- Every other Unix socket, by path or by abstract name.
+- Creating any socket that is not a Unix stream socket: no TCP, UDP, raw, netlink, packet
+  or vsock socket exists for the worker to use.
+- Listening, and binding a socket file of its own.
+- `io_uring`, namespaces and everything else in sections 3 and 4, unchanged.
+
+### How it is enforced
+
+The exact rules are in the generated regions of sections 2, 3 and 4, rendered from the code.
+
+| | Rule | Verified by |
+| --- | --- | --- |
+| **macOS** | One `network-outbound` rule naming the socket, placed after the blanket network deny (section 4). The directory's symlinks are resolved; the profile names the real path. | `TestProxySocketIsTheOnlyWayOut`, `TestDarwinProxySocketIsTheOnlyWayOut`: a confined process reaches its proxy socket and fails to reach a second Unix socket, loopback TCP, UDP, or to listen. |
+| **Linux** | Seccomp replaces the flat denial of `socket` with a block that allows only Unix stream sockets, and Landlock grants the right to resolve a Unix socket on that one file (section 3). The abstract-socket scope stays on. | The seccomp block is checked in the BPF simulator for both architectures, including that it changes the verdict for `socket` and for nothing else. **The Landlock rule and the end-to-end behaviour have not yet been run on a Linux kernel.** `TestProxySocketIsTheOnlyWayOut` exercises them; it must pass under `task test-sandbox-linux` on a kernel new enough to enforce the rule before this is relied on. |
+
+### Requirements and refusals
+
+- **Linux needs a recent Landlock ABI** (the minimum is stated in section 3). Below it,
+  nothing in Landlock or seccomp can tell one Unix socket path from another: allowing Unix
+  sockets would expose D-Bus, a Docker socket, and every other socket the user can reach.
+  `Support.ProxySocket` reports whether the rule can be enforced.
+- **Where it cannot be enforced the worker does not start**, with `ErrUnavailable`. This
+  holds even with `AllowUnsandboxed`: a sandbox that exists but cannot pin the socket is not
+  a reason to run with a wider rule, or with none.
+- The path must be clean, absolute, short enough for a socket address (see *Enforced limits*
+  in section 2), and **outside every `WritePaths` entry**, or the worker could replace the
+  socket with its own.
+- The socket must exist when the worker starts. On Linux a missing socket is an error at
+  stage time, not a silently skipped rule.
+- An older `ntconfine-stage` that does not know the field ignores it, and the worker gets
+  no network: the failure is closed.
+
+### What it does not do
+
+- **It does not filter what the worker sends.** Everything about where traffic goes is the
+  host proxy's job. A proxy that forwards anything gives the worker the whole network.
+- **A Unix socket can carry file descriptors** (`SCM_RIGHTS`). The host end must never send
+  one and should ignore any it receives.
+- **It does not help a program that insists on opening its own TCP connection**, such as one
+  that only understands an `HTTPS_PROXY` URL on loopback. Pinning a loopback TCP port is
+  possible on macOS but not on Linux, where Landlock's TCP rules name a port and not an
+  address, so the worker could reach that port on any host. Doing it properly on Linux needs
+  a network namespace with a relay inside it. That is not implemented.
+- The alternative that needs no rule at all remains available and is tighter still: pass an
+  already-connected socket in `HelperConfig.ExtraFiles`. A worker can read and write an
+  inherited descriptor with `socket` fully denied. Use that for workers you write yourself.
+
+---
+
+## 6. Descriptor, Environment & Lifecycle Hygiene
 
 - **Atomic `CLOEXEC` creation:** Parent-child sockets and spec pipes use
   `SOCK_CLOEXEC` / `O_CLOEXEC` atomically on Linux and hold `syscall.ForkLock`
@@ -259,7 +332,7 @@ a directory is emitted as `(subpath ...)` where this example shows `(literal ...
 
 ---
 
-## 6. Invariant Checklist for Humans and Coding Agents
+## 7. Invariant Checklist for Humans and Coding Agents
 
 When modifying `ntconfine`, verify every item below:
 

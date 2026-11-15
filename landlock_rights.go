@@ -55,6 +55,9 @@ const (
 	accessExecPath = accessRead | accessExecute
 	// accessDevNull is granted on /dev/null.
 	accessDevNull = accessFileRW
+	// accessProxySocket is granted on the Policy.ProxySocket socket file and
+	// on nothing else.
+	accessProxySocket = accessResolveUnix
 	// accessFileMask limits the rights requested for a path that is a file
 	// rather than a directory, as Landlock requires.
 	accessFileMask = accessFileRW | accessExecute | accessIoctlDev
@@ -71,6 +74,13 @@ const (
 	netTCPMinABI = 4
 	// scopeMinABI is the first ABI with abstract Unix socket and signal scoping.
 	scopeMinABI = 6
+	// resolveUnixMinABI is the first ABI that mediates connecting to a
+	// pathname Unix socket (Linux 7.1). Policy.ProxySocket needs it: below
+	// this ABI nothing in Landlock or seccomp can tell one Unix socket path
+	// from another, so a proxy socket is refused rather than half enforced.
+	resolveUnixMinABI = 9
+	// resolveUnixMinKernel is the first Linux release with resolveUnixMinABI.
+	resolveUnixMinKernel = "7.1"
 	// netUDPMinABI is the first ABI that can deny UDP bind and connect/send.
 	netUDPMinABI = 10
 	// fallbackABI is retried when a newer kernel rejects the requested rights.

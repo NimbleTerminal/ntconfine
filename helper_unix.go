@@ -67,6 +67,12 @@ func commandWithMode(cfg HelperConfig, ephemeral bool) (*exec.Cmd, Support, *con
 		return nil, Support{}, nil, nil, err
 	}
 	sup := Probe()
+	// A sandbox that exists but cannot pin the proxy socket is not a reason
+	// to run with less: not unsandboxed, and not with a wider network rule.
+	// The worker does not start, whatever AllowUnsandboxed says.
+	if cfg.Policy.ProxySocket != "" && sup.Available && !sup.ProxySocket {
+		return nil, Support{}, nil, nil, fmt.Errorf("%w: this system cannot restrict a worker to one proxy socket (%s)", ErrUnavailable, sup.Detail)
+	}
 	enforced := sup.Available
 	var (
 		cmd     *exec.Cmd
