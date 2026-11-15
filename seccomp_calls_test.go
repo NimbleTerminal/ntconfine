@@ -15,7 +15,7 @@ var seccompArches = map[string]uint32{"amd64": auditArchX8664, "arm64": auditArc
 func TestStageSeccompProgramDeniesEveryListedSyscall(t *testing.T) {
 	const selfPID = 4242
 	for goarch, audit := range seccompArches {
-		prog, err := buildSeccompProgram(goarch, audit, selfPID, false, false)
+		prog, err := buildSeccompProgram(goarch, audit, selfPID, filterOptions{})
 		if err != nil {
 			t.Fatalf("%s: %v", goarch, err)
 		}
@@ -69,7 +69,7 @@ const (
 // Without a proxy socket, no socket of any kind can be created.
 func TestDefaultFilterDeniesEverySocket(t *testing.T) {
 	for goarch, audit := range seccompArches {
-		prog, err := buildSeccompProgram(goarch, audit, 4242, false, false)
+		prog, err := buildSeccompProgram(goarch, audit, 4242, filterOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -90,7 +90,7 @@ func TestDefaultFilterDeniesEverySocket(t *testing.T) {
 // exists to connect with.
 func TestProxySocketFilterAllowsOnlyUnixStreamSockets(t *testing.T) {
 	for goarch, audit := range seccompArches {
-		prog, err := buildSeccompProgram(goarch, audit, 4242, true, false)
+		prog, err := buildSeccompProgram(goarch, audit, 4242, filterOptions{unixStream: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -135,11 +135,11 @@ func TestProxySocketFilterChangesNothingButSocket(t *testing.T) {
 		{0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff},
 	}
 	for goarch, audit := range seccompArches {
-		closed, err := buildSeccompProgram(goarch, audit, 4242, false, false)
+		closed, err := buildSeccompProgram(goarch, audit, 4242, filterOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		open, err := buildSeccompProgram(goarch, audit, 4242, true, false)
+		open, err := buildSeccompProgram(goarch, audit, 4242, filterOptions{unixStream: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -205,11 +205,11 @@ func TestTruncateFilterChangesOnlyTruncation(t *testing.T) {
 		{0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff},
 	}
 	for goarch, audit := range seccompArches {
-		closed, err := buildSeccompProgram(goarch, audit, 4242, false, false)
+		closed, err := buildSeccompProgram(goarch, audit, 4242, filterOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		open, err := buildSeccompProgram(goarch, audit, 4242, false, true)
+		open, err := buildSeccompProgram(goarch, audit, 4242, filterOptions{truncate: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -247,6 +247,60 @@ func TestTruncateFilterChangesOnlyTruncation(t *testing.T) {
 			if got := evalSeccompBPF(t, open, uint32(nr), audit, 0, 0, 0, 0); got != seccompRetErrno|linuxEPERM {
 				t.Errorf("%s: %s = %#x with truncation allowed, want EPERM", goarch, name, got)
 			}
+		}
+	}
+}
+
+// A GPU policy lets the worker create one more kind of socket, a Unix
+// sequenced-packet socket, and still no stream, datagram or network socket.
+func TestGPUFilterAllowsOnlyUnixSeqpacketSockets(t *testing.T) {
+	for goarch, audit := range seccompArches {
+		prog, err := buildSeccompProgram(goarch, audit, 4242, filterOptions{unixSeqpacket: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nr, _, _ := syscallNR(goarch, "socket")
+		socket := func(domain, typ uint32) uint32 { return evalSeccompBPF(t, prog, uint32(nr), audit, domain, 0, typ, 0) }
+		for _, typ := range withSocketFlags(sockSeqpacket) {
+			if got := socket(afUnix, typ); got != seccompRetAllow {
+				t.Errorf("%s: socket(AF_UNIX, %#x) = %#x, want allow", goarch, typ, got)
+			}
+		}
+		for _, typ := range []uint32{sockStream, sockStream | sockCloexec, testSockDgram, testSockRaw, 0, sockSeqpacket | 0x4000} {
+			if got := socket(afUnix, typ); got != seccompRetErrno|linuxEPERM {
+				t.Errorf("%s: socket(AF_UNIX, %#x) = %#x, want EPERM", goarch, typ, got)
+			}
+		}
+		for _, domain := range []uint32{testAFInet, testAFInet6, testAFNetlink, testAFPacket, testAFVsock} {
+			for _, typ := range []uint32{sockSeqpacket, sockSeqpacket | sockCloexec, sockStream} {
+				if got := socket(domain, typ); got != seccompRetErrno|linuxEPERM {
+					t.Errorf("%s: socket(domain %d, %#x) = %#x, want EPERM", goarch, domain, typ, got)
+				}
+			}
+		}
+		// Both kinds together, as for a GPU worker that also has a proxy socket.
+		both, err := buildSeccompProgram(goarch, audit, 4242, filterOptions{unixStream: true, unixSeqpacket: true, truncate: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, typ := range append(withSocketFlags(sockStream), withSocketFlags(sockSeqpacket)...) {
+			if got := evalSeccompBPF(t, both, uint32(nr), audit, afUnix, 0, typ, 0); got != seccompRetAllow {
+				t.Errorf("%s: combined filter, socket(AF_UNIX, %#x) = %#x, want allow", goarch, typ, got)
+			}
+		}
+		if got := evalSeccompBPF(t, both, uint32(nr), audit, testAFInet, 0, sockStream, 0); got != seccompRetErrno|linuxEPERM {
+			t.Errorf("%s: combined filter allows a network socket: %#x", goarch, got)
+		}
+		// Everything after the socket block still works in the combined filter.
+		for name, c := range map[string][2]uint32{"io_uring_setup": {0, seccompRetErrno | linuxEPERM}, "unshare": {0, seccompRetErrno | linuxEPERM}, "clone3": {0, seccompRetErrno | linuxENOSYS}} {
+			n, _, _ := syscallNR(goarch, name)
+			if got := evalSeccompBPF(t, both, uint32(n), audit, c[0], 0, 0, 0); got != c[1] {
+				t.Errorf("%s: combined filter, %s = %#x, want %#x", goarch, name, got, c[1])
+			}
+		}
+		clone, _, _ := syscallNR(goarch, "clone")
+		if got := evalSeccompBPF(t, both, uint32(clone), audit, cloneNewMask, 0, 0, 0); got != seccompRetErrno|linuxEPERM {
+			t.Errorf("%s: combined filter lets clone make a namespace: %#x", goarch, got)
 		}
 	}
 }

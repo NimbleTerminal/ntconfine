@@ -190,19 +190,35 @@ const (
 
 // buildSeccompProgram compiles the stage filter for goarch from deniedGroups
 // and the argument-inspected syscalls above.
-// buildSeccompProgram builds the stage filter for goarch. With
-// allowUnixStream false, socket(2) is denied outright. With it true, which
-// is the case only for a policy with a proxy socket, Unix stream sockets may
-// be created and nothing else. With allowTruncate true, truncate(2) and
-// opening with O_TRUNC are left to Landlock, which permits them only on
-// files the policy lets the worker write.
-func buildSeccompProgram(goarch string, arch, selfPID uint32, allowUnixStream, allowTruncate bool) ([]sockFilter, error) {
+// filterOptions are the ways a policy loosens the stage filter.
+type filterOptions struct {
+	// unixStream lets the worker create Unix stream sockets, for a policy
+	// with a proxy socket.
+	unixStream bool
+	// unixSeqpacket lets the worker create Unix sequenced-packet sockets.
+	// The NVIDIA library creates one while starting, to look for its
+	// optional process-sharing daemon, and fails outright if it cannot.
+	unixSeqpacket bool
+	// truncate leaves truncate(2) and O_TRUNC to Landlock.
+	truncate bool
+}
+
+// buildSeccompProgram builds the stage filter for goarch. By default
+// socket(2) is denied outright and so is every open with O_TRUNC.
+func buildSeccompProgram(goarch string, arch, selfPID uint32, opt filterOptions) ([]sockFilter, error) {
 	denied, err := deniedSyscalls(goarch)
 	if err != nil {
 		return nil, err
 	}
 	unixSocketNR := uint32(noSyscall)
-	if allowUnixStream {
+	var unixTypes []uint32
+	if opt.unixStream {
+		unixTypes = append(unixTypes, withSocketFlags(sockStream)...)
+	}
+	if opt.unixSeqpacket {
+		unixTypes = append(unixTypes, withSocketFlags(sockSeqpacket)...)
+	}
+	if len(unixTypes) > 0 {
 		nr, ok, err := syscallNR(goarch, "socket")
 		if err != nil || !ok {
 			return nil, fmt.Errorf("ntconfine: socket syscall number unavailable for %s: %v", goarch, err)
@@ -214,12 +230,12 @@ func buildSeccompProgram(goarch string, arch, selfPID uint32, allowUnixStream, a
 	if err != nil {
 		return nil, err
 	}
-	if allowTruncate {
+	if opt.truncate {
 		if nr, ok, err := syscallNR(goarch, "truncate"); err == nil && ok {
 			denied = slices.DeleteFunc(denied, func(d uintptr) bool { return d == nr })
 		}
 		f.open, f.openat = noSyscall, noSyscall
 	}
 	return compileSeccompProgram(denied, f.clone, f.clone3, f.open, f.openat, f.ioctl, f.tgkill, f.tkill,
-		unixSocketNR, arch, selfPID, linuxEPERM, linuxENOSYS), nil
+		unixSocketNR, unixTypes, arch, selfPID, linuxEPERM, linuxENOSYS), nil
 }

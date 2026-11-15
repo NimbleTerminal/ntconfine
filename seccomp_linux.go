@@ -28,8 +28,8 @@ func auditArch() uint32 {
 // ENOSYS, tgkill/tkill are restricted to os.Getpid(), clone with namespace
 // flags fails with EPERM, and a call from another architecture or ABI kills
 // the process.
-func denySyscalls(allowUnixStream, allowTruncate bool) error {
-	prog, err := buildSeccompProgram(runtime.GOARCH, auditArch(), uint32(os.Getpid()), allowUnixStream, allowTruncate)
+func denySyscalls(opt filterOptions) error {
+	prog, err := buildSeccompProgram(runtime.GOARCH, auditArch(), uint32(os.Getpid()), opt)
 	if err != nil {
 		return err
 	}

@@ -551,7 +551,7 @@ func TestSeccompBPFSimulator(t *testing.T) {
 		enosysCode = 38
 	)
 	denied := []uintptr{nrKill, nrUnshare}
-	prog := compileSeccompProgram(denied, nrClone, nrClone3, nrOpen, nrOpenat, nrIoctl, nrTgkill, nrTkill, noSyscall, auditArchX8664, selfPID, epermCode, enosysCode)
+	prog := compileSeccompProgram(denied, nrClone, nrClone3, nrOpen, nrOpenat, nrIoctl, nrTgkill, nrTkill, noSyscall, nil, auditArchX8664, selfPID, epermCode, enosysCode)
 	wantEperm := uint32(seccompRetErrno | epermCode)
 	wantEnosys := uint32(seccompRetErrno | enosysCode)
 

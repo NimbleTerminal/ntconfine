@@ -236,6 +236,7 @@ func renderSeccomp() string {
 	b.WriteString("- **`tgkill`** and **`tkill`** return `EPERM` unless their first argument is the worker's own PID.\n")
 	fmt.Fprintf(&b, "- **`socket`** is denied outright (below) unless the policy sets `Policy.ProxySocket`. Then it is allowed only for domain `AF_UNIX` (`%d`) with type `SOCK_STREAM` (`%d`), alone or with `SOCK_NONBLOCK` (`%#x`) and `SOCK_CLOEXEC` (`%#x`); any other domain, type or flag returns `EPERM`.\n",
 		afUnix, sockStream, uint32(sockNonblock), uint32(sockCloexec))
+	fmt.Fprintf(&b, "- **`socket`** with `Policy.GPU`: also allowed for `AF_UNIX` with type `SOCK_SEQPACKET` (`%d`) and the same two flags. The NVIDIA library creates one such socket while starting and fails if it cannot.\n", sockSeqpacket)
 	b.WriteString("- **Denied with `EPERM`:**\n")
 	for _, g := range deniedGroups {
 		calls := make([]string, len(g.Calls))

@@ -161,6 +161,7 @@ Network and IPC rights are handled with no allow rules, so they are denied outri
 - **`ioctl`** returns `EPERM` for these request codes: `FS_IOC_SETFLAGS` (`0x40086602`), `FS_IOC32_SETFLAGS` (`0x40046602`), `FS_IOC_FSSETXATTR` (`0x401c5820`), `TIOCSTI` (`0x5412`).
 - **`tgkill`** and **`tkill`** return `EPERM` unless their first argument is the worker's own PID.
 - **`socket`** is denied outright (below) unless the policy sets `Policy.ProxySocket`. Then it is allowed only for domain `AF_UNIX` (`1`) with type `SOCK_STREAM` (`1`), alone or with `SOCK_NONBLOCK` (`0x800`) and `SOCK_CLOEXEC` (`0x80000`); any other domain, type or flag returns `EPERM`.
+- **`socket`** with `Policy.GPU`: also allowed for `AF_UNIX` with type `SOCK_SEQPACKET` (`5`) and the same two flags. The NVIDIA library creates one such socket while starting and fails if it cannot.
 - **Denied with `EPERM`:**
   - **Network and IPC:** `socket`, `openat2`.
   - **Cross-process signals and FD/memory inspection:** `kill`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `pidfd_send_signal`, `pidfd_open`, `pidfd_getfd`, `process_vm_readv`, `process_vm_writev`, `process_madvise`, `ptrace`, `kcmp`.
@@ -317,7 +318,8 @@ The exact rules are in the generated regions of sections 2, 3 and 4, rendered fr
 ## 6. GPU: an Opt-In for Workers That Run Models
 
 By default a worker cannot use the GPU. `Policy.GPU` grants it, for a worker that runs a
-model with a GPU runtime such as Metal.
+model with a GPU runtime such as Metal or CUDA. It is implemented for Apple silicon and
+for the NVIDIA driver on Linux.
 
 ### What is granted, and how it was found
 
@@ -339,6 +341,43 @@ read.** A process that touches Metal reads its working directory at start-up and
 without a message if it cannot. Set `HelperConfig.Dir`; a GPU policy without it is refused
 with an error that says so.
 
+### Linux with the NVIDIA driver
+
+Found by tracing a CUDA runtime loading and running a model, then running the same thing
+confined and removing each refusal that stopped it. With `Policy.GPU` the worker gets:
+
+| Grant | Why |
+| --- | --- |
+| Open `/dev/nvidiactl`, `/dev/nvidia-uvm` and each `/dev/nvidia<N>` read-write, with their device ioctls | These are the driver. Everything the GPU does is an ioctl on them |
+| Read `/proc/driver/nvidia`, `/proc/self`, `/proc/devices`, `/proc/cpuinfo`, `/proc/sys/vm/mmap_min_addr`, and under `/sys`: `devices/system/{cpu,memory,node}`, `bus/pci/devices`, `kernel/mm/transparent_hugepage` | The driver's library reads them to find the device and lay out memory |
+| Write `/proc/self/task` and `/proc/self/oom_score_adj` | The library names its threads and sets its own out-of-memory score, and fails if it cannot. A process can do both by other means |
+| `truncate(2)` and `O_TRUNC` left to Landlock, as with `Policy.AllowTruncate` | The library opens those `/proc` files with `O_TRUNC` |
+| `socket(AF_UNIX, SOCK_SEQPACKET)` | The library creates one while starting, to look for NVIDIA's optional process-sharing daemon. It was tested with five different errors injected into that call and every one made start-up fail, so the call has to succeed. The daemon need not exist |
+
+The caller still lists what is specific to the installation in `ReadPaths`: the CUDA
+library directory, `/etc/ld.so.cache`, `/usr/share/nvidia`, the runtime's own library and
+the model.
+
+**The socket grant is the one to weigh.** Every other socket domain and type stays refused
+by seccomp, and abstract Unix sockets are refused by Landlock's scoping. What the worker can
+then connect to depends on the kernel:
+
+- **Linux 7.1 and later** (Landlock ABI 9): nothing. Connecting to a pathname socket needs a
+  Landlock grant, and none is given.
+- **Older kernels**: any sequenced-packet Unix socket with a path, that the user's file
+  permissions allow. Landlock cannot refuse it there. Such sockets are uncommon (the usual
+  desktop and daemon sockets are stream sockets, which stay refused), but a machine that has
+  one a worker should not reach is exposed. The grant is not refused on older kernels the
+  way a proxy socket is, because the GPU would then be unusable on every current
+  distribution kernel; this is a trade made for usability and it can be made strict.
+
+Verified on Linux 7.0 (aarch64, NVIDIA GB10, Landlock ABI 8) by ntbrainbox's
+`TestLiveConfinedDS4`: an 87 GB model loaded and ran a turn with tool calls inside the
+sandbox, in about the time it takes outside it (25 s to load, 39 s for the turn). The seccomp part is also checked in a simulator
+for both architectures (`TestGPUFilterAllowsOnlyUnixSeqpacketSockets`). Non-fatal refusals
+seen in the trace and left refused: a NUMA node file under one PCI device, `/etc/localtime`,
+and removing and recreating nodes under `/dev/char`.
+
 ### What it exposes
 
 - **The GPU driver.** It is a large body of kernel code, and a worker with the GPU calls
@@ -346,7 +385,7 @@ with an error that says so.
   exposure every application with a window has, and browsers confine it to one dedicated
   process for this reason. Grant it to a worker that runs a model; do not grant it to a
   worker that only parses files.
-- **The shader compiler service.** The worker hands it shader source to compile. The service
+- **The shader compiler service** (macOS). The worker hands it shader source to compile. The service
   runs as its own process under its own sandbox, outside this one.
 - **The machine's GPU time and memory.** Nothing here limits how much a worker uses, and on
   macOS there is no address-space limit either (section 1). A worker can make the machine
@@ -358,10 +397,12 @@ with an error that says so.
 
 - **Apple silicon only.** The device class named in the rule is Apple's own GPU. An Intel Mac
   has different ones; there the grant gives the worker nothing and Metal finds no device.
-- **Linux is not implemented.** A policy that sets `GPU` is refused there, by the host and by
-  the stage. It needs the driver's device nodes with their device ioctls, the driver's
-  libraries, and the parts of `/sys` and `/proc` it reads to find devices. None of that has
-  been worked out or tested.
+- **On Linux, the NVIDIA driver only.** A policy that sets `GPU` on a machine without its
+  device nodes is refused. Other drivers (the DRM render nodes that Vulkan and OpenCL use on
+  AMD and Intel hardware) have not been worked out. x86-64 with NVIDIA has not been run; it
+  is expected to be the same.
+- **On Linux, tested with one CUDA runtime and one driver version.** Another may read or
+  write something else.
 - **The shader cache is not writable**, so a worker compiles its shaders again each time it
   starts. This is once per process, not once per use: after a process has compiled a shader
   and built its pipeline, running it again costs nothing extra. What is lost is the on-disk
@@ -372,8 +413,9 @@ with an error that says so.
     next to loading a model.
   - If it matters, the fix to try is a writable cache directory of the worker's own, not
     the user's real one. Whether Metal can be pointed at one inside the sandbox is untested.
-- **Verified with a small compute pass, not with a model runtime.** A real engine may ask
-  for more: very large allocations, more threads, other frameworks. That has not been run.
+- **On macOS, verified with a small compute pass, not with a model runtime.** A real engine
+  may ask for more: very large allocations, more threads, other frameworks. That has not
+  been run.
 - `Support.GPU` reports whether the grant is available. Where it is not, the worker does not
   start, whatever `AllowUnsandboxed` says.
 

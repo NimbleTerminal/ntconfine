@@ -88,6 +88,7 @@ func Probe() Support {
 			Mechanism:   MechanismLandlock,
 			LandlockABI: capped,
 			ProxySocket: capped >= resolveUnixMinABI,
+			GPU:         len(gpuDeviceNodes()) > 0,
 			Deprecated:  false,
 			Detail:      detail,
 		}
@@ -102,6 +103,44 @@ func Probe() Support {
 		Deprecated: false,
 		Detail:     detail,
 	}
+}
+
+// What a worker needs for GPU computation with the NVIDIA driver. Found by
+// tracing a CUDA runtime loading and running a model, then confirmed by
+// running the same thing confined (ntbrainbox's live ds4 test).
+var (
+	// gpuDevicePatterns are the driver's device nodes: the control device,
+	// the unified-memory device, and one node per GPU.
+	gpuDevicePatterns = []string{"/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia[0-9]*"}
+	// gpuSelfWritePaths are entries of the worker's own process that the
+	// driver's library writes: its threads' names and its own
+	// out-of-memory score. A process can change both by other means.
+	gpuSelfWritePaths = []string{"/proc/self/task", "/proc/self/oom_score_adj"}
+	// gpuReadPaths are what the driver's user-space library reads to find
+	// the device and lay out memory: the driver's own parameters, the
+	// process's own maps, and the machine's CPU, memory and NUMA layout.
+	gpuReadPaths = []string{
+		"/proc/driver/nvidia",
+		"/proc/self",
+		"/proc/devices",
+		"/proc/cpuinfo",
+		"/proc/sys/vm/mmap_min_addr",
+		"/sys/devices/system/cpu",
+		"/sys/devices/system/memory",
+		"/sys/devices/system/node",
+		"/sys/bus/pci/devices",
+		"/sys/kernel/mm/transparent_hugepage",
+	}
+)
+
+// gpuDeviceNodes returns the GPU device nodes present on this machine.
+func gpuDeviceNodes() []string {
+	var nodes []string
+	for _, pattern := range gpuDevicePatterns {
+		matches, _ := filepath.Glob(pattern)
+		nodes = append(nodes, matches...)
+	}
+	return nodes
 }
 
 // DefaultLibPaths returns the default shared-library and fontconfig/font search
@@ -439,10 +478,9 @@ func RunStagePolicy(pol Policy, workerPath string, workerArgs []string) error {
 	if cgoLinked() {
 		return ErrCgoStage
 	}
-	if pol.GPU {
-		// Not implemented: it needs the driver's device nodes with their
-		// ioctls, which have not been worked out or tested.
-		return fmt.Errorf("%w: GPU access for a confined worker is not implemented on Linux", ErrUnavailable)
+	gpuNodes := gpuDeviceNodes()
+	if pol.GPU && len(gpuNodes) == 0 {
+		return fmt.Errorf("%w: no supported GPU device on this machine (looked for the NVIDIA device nodes)", ErrUnavailable)
 	}
 	resolvedWorker, err := VerifyBinary(workerPath)
 	if err != nil {
@@ -482,6 +520,23 @@ func RunStagePolicy(pol Policy, workerPath string, workerArgs []string) error {
 			return err
 		}
 	}
+	if pol.GPU {
+		for _, node := range gpuNodes {
+			if err := r.add(node, accessGPUDevice); err != nil {
+				return err
+			}
+		}
+		for _, p := range gpuReadPaths {
+			if err := r.add(p, accessReadPath); err != nil {
+				return err
+			}
+		}
+		for _, p := range gpuSelfWritePaths {
+			if err := r.add(p, accessGPUSelfWrite); err != nil {
+				return err
+			}
+		}
+	}
 	if err := r.restrict(); err != nil {
 		return err
 	}
@@ -491,7 +546,14 @@ func RunStagePolicy(pol Policy, workerPath string, workerArgs []string) error {
 	// socket(2) stays denied outright unless the policy names a proxy
 	// socket, in which case only Unix stream sockets can be created and the
 	// Landlock rule above decides which one can be reached.
-	if err := denySyscalls(pol.ProxySocket != "", pol.AllowTruncate); err != nil {
+	// The NVIDIA library opens its thread-name files with O_TRUNC and
+	// creates a Unix sequenced-packet socket while starting, and fails if
+	// either is refused, so a GPU policy loosens both.
+	if err := denySyscalls(filterOptions{
+		unixStream:    pol.ProxySocket != "",
+		unixSeqpacket: pol.GPU,
+		truncate:      pol.AllowTruncate || pol.GPU,
+	}); err != nil {
 		fmt.Fprintln(os.Stderr, "ntconfine:", err)
 		os.Exit(1)
 	}

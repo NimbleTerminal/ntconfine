@@ -58,6 +58,14 @@ const (
 	// accessProxySocket is granted on the Policy.ProxySocket socket file and
 	// on nothing else.
 	accessProxySocket = accessResolveUnix
+	// accessGPUDevice is granted on each GPU device node when the policy
+	// sets GPU: open it read-write and issue its device ioctls.
+	accessGPUDevice = accessReadFile | accessWriteFile | accessIoctlDev
+	// accessGPUSelfWrite is granted on the worker's own thread entries in
+	// /proc when the policy sets GPU. The NVIDIA library names its threads
+	// by writing their comm files, opening them with O_TRUNC, and fails
+	// start-up outright if it cannot.
+	accessGPUSelfWrite = accessRead | accessWriteFile | accessTruncate
 	// accessFileMask limits the rights requested for a path that is a file
 	// rather than a directory, as Landlock requires.
 	accessFileMask = accessFileRW | accessExecute | accessIoctlDev
