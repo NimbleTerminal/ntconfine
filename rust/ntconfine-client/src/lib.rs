@@ -33,6 +33,25 @@ pub struct Policy {
     pub max_address_space: u64,
     pub max_open_files: u64,
     pub max_processes: u64,
+    /// When non-empty, the one network destination the worker may reach: a
+    /// Unix domain stream socket that the host owns and listens on. Every
+    /// other socket stays denied. The path must be clean and absolute, at
+    /// most [`MAX_PROXY_SOCKET_PATH_BYTES`] long, outside every `write_paths`
+    /// entry, and the socket must exist when the worker starts. Enforcement
+    /// needs Landlock ABI 9 (Linux 7.1) or macOS; elsewhere the stage refuses
+    /// to start the worker. Matches the Go `Policy.ProxySocket`.
+    pub proxy_socket: String,
+    /// Lets the worker truncate the files it may write (`O_TRUNC` and
+    /// `truncate(2)`), which the Linux stage otherwise refuses outright.
+    /// Which files those are is still decided by `write_paths`. Matches the
+    /// Go `Policy.AllowTruncate`.
+    pub allow_truncate: bool,
+    /// Lets the worker use the machine's GPU for computation (Apple silicon,
+    /// or the NVIDIA driver on Linux). It exposes the GPU driver to the
+    /// worker; see `SECURITY.md` section 6. A policy that sets it must be
+    /// started with a working directory the worker may read, through
+    /// [`start_stage_in`]. Matches the Go `Policy.GPU`.
+    pub gpu: bool,
 }
 
 impl Policy {
@@ -47,6 +66,9 @@ impl Policy {
             max_address_space: 0,
             max_open_files: 0,
             max_processes: 0,
+            proxy_socket: String::new(),
+            allow_truncate: false,
+            gpu: false,
         }
     }
 }
@@ -56,6 +78,10 @@ pub const MAX_POLICY_PATHS: usize = 128;
 
 /// Maximum total byte length of all [`Policy`] paths.
 pub const MAX_POLICY_PATH_BYTES: usize = 32768;
+
+/// Longest [`Policy::proxy_socket`] path accepted. A Unix socket address holds
+/// 104 bytes on macOS and 108 on Linux, including the terminating NUL.
+pub const MAX_PROXY_SOCKET_PATH_BYTES: usize = 103;
 
 /// Maximum encoded [`StageSpec`] size accepted by `ntconfine-stage`.
 pub const MAX_SPEC_BYTES: usize = 1 << 20;
@@ -244,7 +270,9 @@ impl StageSpec {
     /// and every policy path must be absolute, free of control characters, and
     /// already clean (no `.`/`..` elements, repeated or trailing separators);
     /// each path list holds at most [`MAX_POLICY_PATHS`] entries and all policy
-    /// paths together are at most [`MAX_POLICY_PATH_BYTES`] bytes.
+    /// paths together are at most [`MAX_POLICY_PATH_BYTES`] bytes. A proxy
+    /// socket path must also be clean and absolute, at most
+    /// [`MAX_PROXY_SOCKET_PATH_BYTES`] long, and outside every write path.
     pub fn validate(&self) -> io::Result<()> {
         validate_clean_abs_path(&self.worker_path)?;
         let mut total = 0usize;
@@ -268,6 +296,26 @@ impl StageSpec {
                     )));
                 }
                 validate_clean_abs_path(path)?;
+            }
+        }
+        let proxy = &self.policy.proxy_socket;
+        if !proxy.is_empty() {
+            validate_clean_abs_path(proxy)?;
+            if proxy.len() > MAX_PROXY_SOCKET_PATH_BYTES {
+                return Err(invalid_input(format!(
+                    "ntconfine: proxy socket path is {} bytes (max {MAX_PROXY_SOCKET_PATH_BYTES})",
+                    proxy.len()
+                )));
+            }
+            // A worker that can write where the socket lives could replace it
+            // with one of its own.
+            for w in &self.policy.write_paths {
+                let prefix = format!("{}/", w.trim_end_matches('/'));
+                if proxy == w || proxy.starts_with(&prefix) {
+                    return Err(invalid_input(format!(
+                        "ntconfine: proxy socket {proxy:?} is inside the writable path {w:?}"
+                    )));
+                }
             }
         }
         Ok(())
@@ -312,6 +360,18 @@ impl StageSpec {
         json.push_str(&self.policy.max_open_files.to_string());
         json.push_str(",\"max_processes\":");
         json.push_str(&self.policy.max_processes.to_string());
+        // Like the Go encoder, leave these out when unset, so a spec that
+        // does not use them reads the same to every stage version.
+        if !self.policy.proxy_socket.is_empty() {
+            json.push_str(",\"proxy_socket\":");
+            push_json_str(&mut json, &self.policy.proxy_socket);
+        }
+        if self.policy.allow_truncate {
+            json.push_str(",\"allow_truncate\":true");
+        }
+        if self.policy.gpu {
+            json.push_str(",\"gpu\":true");
+        }
         json.push_str("}}");
         Ok(base64_raw_url_encode(json.as_bytes()))
     }
@@ -421,6 +481,20 @@ impl Drop for Process {
 /// Launches `stage_path` (`ntconfine-stage`) with `--stage fd:4`, passing `spec`
 /// over an inherited pipe at `fd 4` and an `AF_UNIX` stream socket at `fd 3`.
 pub fn start_stage(stage_path: impl AsRef<Path>, spec: &StageSpec) -> io::Result<Process> {
+    start_stage_in(stage_path, spec, None)
+}
+
+/// Like [`start_stage`], and starts the worker in the working directory `dir`
+/// when one is given, as the Go `HelperConfig.Dir` does. `None` leaves the
+/// host's own working directory, which the worker usually may not read. A
+/// policy that grants the GPU must be given a directory the worker may read:
+/// a process that touches the GPU reads its working directory at start-up and
+/// can die without a message if it cannot.
+pub fn start_stage_in(
+    stage_path: impl AsRef<Path>,
+    spec: &StageSpec,
+    dir: Option<&Path>,
+) -> io::Result<Process> {
     let stage_path = stage_path.as_ref();
     if stage_path.as_os_str().is_empty() {
         return Err(io::Error::new(
@@ -430,6 +504,23 @@ pub fn start_stage(stage_path: impl AsRef<Path>, spec: &StageSpec) -> io::Result
     }
     let stage_path = verify_binary(stage_path)?;
     spec.validate()?;
+    match dir {
+        Some(dir) => match dir.to_str() {
+            Some(d) => validate_clean_abs_path(d)?,
+            None => {
+                return Err(invalid_input(format!(
+                    "ntconfine: working directory {dir:?} is not valid UTF-8"
+                )))
+            }
+        },
+        None if spec.policy.gpu => {
+            return Err(invalid_input(
+                "ntconfine: a policy that grants the GPU needs a working directory the worker may read (start_stage_in)"
+                    .to_string(),
+            ))
+        }
+        None => {}
+    }
 
     let encoded = spec.encode()?;
     if encoded.len() > MAX_SPEC_BYTES {
@@ -451,6 +542,9 @@ pub fn start_stage(stage_path: impl AsRef<Path>, spec: &StageSpec) -> io::Result
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    if let Some(dir) = dir {
+        cmd.current_dir(dir);
+    }
 
     unsafe {
         cmd.pre_exec(move || {
@@ -701,5 +795,81 @@ mod tests {
         let mut pol = Policy::default();
         pol.read_paths = vec!["/r".to_string(); MAX_POLICY_PATHS + 1];
         assert!(StageSpec::new("/bin/true", vec![], pol).validate().is_err());
+    }
+
+    fn with_proxy(proxy: &str, write_paths: &[&str]) -> StageSpec {
+        let mut pol = Policy::default();
+        pol.proxy_socket = proxy.to_string();
+        pol.write_paths = write_paths.iter().map(|s| s.to_string()).collect();
+        StageSpec::new("/bin/true", vec![], pol)
+    }
+
+    #[test]
+    fn validate_proxy_socket() {
+        assert!(with_proxy("/run/p/proxy.sock", &["/work"]).validate().is_ok());
+        // Not a prefix match on a path element.
+        assert!(with_proxy("/work2/proxy.sock", &["/work"]).validate().is_ok());
+        for bad in ["rel.sock", "/a/../p.sock", "/a//p.sock", "/a/p.sock/", "/a\np.sock"] {
+            assert!(with_proxy(bad, &[]).validate().is_err(), "accepted {bad:?}");
+        }
+        // Inside, or the same as, a writable path.
+        assert!(with_proxy("/work/proxy.sock", &["/work"]).validate().is_err());
+        assert!(with_proxy("/work/a/proxy.sock", &["/tmp", "/work"]).validate().is_err());
+        assert!(with_proxy("/work", &["/work"]).validate().is_err());
+        assert!(with_proxy("/proxy.sock", &["/"]).validate().is_err());
+        // Length: the limit itself is accepted, one more byte is not.
+        let at_limit = format!("/{}", "s".repeat(MAX_PROXY_SOCKET_PATH_BYTES - 1));
+        assert!(with_proxy(&at_limit, &[]).validate().is_ok());
+        assert!(with_proxy(&format!("{at_limit}x"), &[]).validate().is_err());
+    }
+
+    fn decode(spec: &StageSpec) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let (mut out, mut acc, mut bits) = (Vec::new(), 0u32, 0);
+        for b in spec.encode().unwrap().bytes() {
+            acc = (acc << 6) | TABLE.iter().position(|&t| t == b).unwrap() as u32;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((acc >> bits) as u8);
+            }
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn encode_new_fields_only_when_set() {
+        let json = decode(&StageSpec::new("/bin/true", vec![], Policy::default()));
+        for absent in ["proxy_socket", "allow_truncate", "gpu"] {
+            assert!(!json.contains(absent), "{absent} in {json}");
+        }
+        let mut pol = Policy::default();
+        pol.proxy_socket = "/run/p/\"q\".sock".to_string();
+        pol.allow_truncate = true;
+        pol.gpu = true;
+        let json = decode(&StageSpec::new("/bin/true", vec![], pol));
+        assert!(
+            json.ends_with(
+                r#","proxy_socket":"/run/p/\"q\".sock","allow_truncate":true,"gpu":true}}"#
+            ),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn gpu_policy_needs_a_working_directory() {
+        let exe = std::env::current_exe().unwrap();
+        let mut pol = Policy::default();
+        pol.gpu = true;
+        let spec = StageSpec::new("/bin/true", vec![], pol);
+        // Refused before anything is launched; `exe` only has to pass the
+        // stage binary checks.
+        let err = start_stage(&exe, &spec).err().expect("GPU without a directory");
+        assert!(err.to_string().contains("working directory"), "{err}");
+        let err = start_stage_in(&exe, &spec, Some(Path::new("rel/dir")))
+            .err()
+            .expect("relative directory");
+        assert!(err.to_string().contains("absolute"), "{err}");
     }
 }

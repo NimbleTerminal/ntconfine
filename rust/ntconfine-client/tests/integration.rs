@@ -1,10 +1,10 @@
 // Copyright (c) 2026 Neomantra Corp. Licensed under the MIT License.
 
-use ntconfine_client::{start_stage, Policy, StageSpec};
+use ntconfine_client::{start_stage, start_stage_in, Policy, StageSpec};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::io::{FromRawFd, OwnedFd};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
@@ -16,9 +16,169 @@ fn main() {
         return;
     }
 
-    println!("running 1 test");
+    if args.len() >= 5 && args[1] == "--rust-worker-agent" {
+        run_worker_agent(&args[2], &args[3], &args[4]);
+        return;
+    }
+
+    println!("running 2 tests");
     test_rust_stage_confinement();
-    println!("test test_rust_stage_confinement ... ok\n\ntest result: ok. 1 passed; 0 failed");
+    println!("test test_rust_stage_confinement ... ok");
+    test_rust_agent_policy_fields();
+    println!("test test_rust_agent_policy_fields ... ok\n\ntest result: ok. 2 passed; 0 failed");
+}
+
+/// Connects to a Unix socket and reads the greeter's line, so "true" means
+/// data crossed, not only that connect returned.
+fn greeted(path: &str) -> bool {
+    let Ok(mut c) = UnixStream::connect(path) else {
+        return false;
+    };
+    let _ = c.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut buf = [0u8; 5];
+    c.read_exact(&mut buf).is_ok() && &buf == b"hello"
+}
+
+fn run_worker_agent(write_dir: &str, proxy: &str, other: &str) {
+    let mut conn = unsafe { UnixStream::from(OwnedFd::from_raw_fd(3)) };
+    let cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // std::fs::write opens with O_TRUNC, as most programs do.
+    let target = PathBuf::from(write_dir).join("out.txt");
+    let write_new = std::fs::write(&target, b"first version, the longer one").is_ok();
+    let overwrite = std::fs::write(&target, b"second").is_ok();
+    let report = format!(
+        "cwd={cwd} write_new={write_new} overwrite={overwrite} proxy={} other={}\n",
+        greeted(proxy),
+        greeted(other)
+    );
+    let _ = conn.write_all(report.as_bytes());
+    let _ = conn.shutdown(std::net::Shutdown::Write);
+}
+
+fn stage_binary() -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("repo root");
+    std::env::var_os("NTCONFINE_STAGE_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo_root.join("bin").join("ntconfine-stage"))
+}
+
+fn start_greeter(path: &std::path::Path) {
+    let listener = UnixListener::bind(path).expect("bind greeter");
+    std::thread::spawn(move || {
+        for c in listener.incoming().flatten() {
+            let mut c = c;
+            let _ = c.write_all(b"hello\n");
+        }
+    });
+}
+
+/// Runs the agent worker under `policy` and returns its report and stderr. An
+/// empty report means the stage refused to start the worker.
+fn run_agent(policy: Policy, dir: Option<&std::path::Path>, args: [&str; 3]) -> (String, String) {
+    let self_exe = std::env::current_exe().expect("current_exe");
+    let self_exe = std::fs::canonicalize(&self_exe).unwrap_or(self_exe);
+    let mut policy = policy;
+    policy
+        .exec_paths
+        .push(self_exe.to_string_lossy().into_owned());
+    let mut worker_args = vec!["--rust-worker-agent".to_string()];
+    worker_args.extend(args.iter().map(|s| s.to_string()));
+    let spec = StageSpec::new(self_exe.to_string_lossy().into_owned(), worker_args, policy);
+    let mut proc = start_stage_in(stage_binary(), &spec, dir).expect("start_stage_in");
+    let mut report = String::new();
+    let _ = proc.conn.read_to_string(&mut report);
+    let _ = proc.close();
+    (report, proc.stderr())
+}
+
+/// The fields added for agent workloads: `allow_truncate`, `proxy_socket`,
+/// and the working directory. (`gpu` needs GPU hardware and is covered only
+/// by the unit tests.)
+fn test_rust_agent_policy_fields() {
+    let pid = std::process::id();
+    // A Unix socket path must be short, so not std::env::temp_dir() on macOS.
+    let raw = PathBuf::from(format!("/tmp/ntc-rs-{pid}"));
+    let _ = std::fs::remove_dir_all(&raw);
+    std::fs::create_dir_all(raw.join("w")).expect("create dirs");
+    std::fs::create_dir_all(raw.join("s")).expect("create dirs");
+    let base = std::fs::canonicalize(&raw).expect("canonicalize");
+    let write_dir = base.join("w");
+    let proxy = base.join("s").join("proxy.sock");
+    let other = base.join("s").join("other.sock");
+    start_greeter(&proxy);
+    start_greeter(&other);
+    let (w, p, o) = (
+        write_dir.to_str().unwrap(),
+        proxy.to_str().unwrap(),
+        other.to_str().unwrap(),
+    );
+    let base_policy = || {
+        let mut pol = Policy::default_policy();
+        pol.write_paths.push(w.to_string());
+        pol
+    };
+
+    // 1. allow_truncate and a working directory; no proxy socket, so no
+    //    Unix socket is reachable, the one named "proxy" included.
+    let mut pol = base_policy();
+    pol.allow_truncate = true;
+    let (report, stderr) = run_agent(pol, Some(&write_dir), [w, p, o]);
+    for want in [
+        format!("cwd={w} "),
+        "write_new=true".into(),
+        "overwrite=true".into(),
+        "proxy=false".into(),
+        "other=false".into(),
+    ] {
+        assert!(
+            report.contains(&want),
+            "allow_truncate: want {want:?} in report={report:?} stderr={stderr:?}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(write_dir.join("out.txt")).ok().as_deref(),
+        Some(&b"second"[..])
+    );
+
+    // 2. Without allow_truncate the Linux stage refuses every O_TRUNC open.
+    let _ = std::fs::remove_file(write_dir.join("out.txt"));
+    let (report, stderr) = run_agent(base_policy(), Some(&write_dir), [w, p, o]);
+    let want = if cfg!(target_os = "linux") {
+        "overwrite=false"
+    } else {
+        "overwrite=true"
+    };
+    assert!(
+        report.contains(want),
+        "no allow_truncate: want {want:?} in report={report:?} stderr={stderr:?}"
+    );
+
+    // 3. A proxy socket: the worker reaches it and no other socket. Where the
+    //    kernel cannot pin one socket (Linux before 7.1) the stage must refuse
+    //    to start the worker, and say why.
+    let mut pol = base_policy();
+    pol.proxy_socket = p.to_string();
+    let (report, stderr) = run_agent(pol, Some(&write_dir), [w, p, o]);
+    if report.is_empty() {
+        assert!(
+            cfg!(target_os = "linux") && stderr.contains("proxy socket needs Landlock ABI"),
+            "proxy socket: the worker did not start, and not for the expected reason: stderr={stderr:?}"
+        );
+        println!("  proxy socket: refused by this kernel, as designed ({stderr})");
+    } else {
+        assert!(
+            report.contains("proxy=true") && report.contains("other=false"),
+            "proxy socket: report={report:?} stderr={stderr:?}"
+        );
+        println!("  proxy socket: enforced (reached the proxy socket, refused the other)");
+    }
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 fn run_worker_probe(tmp_dir: &str) {
