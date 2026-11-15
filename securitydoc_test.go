@@ -244,7 +244,7 @@ func renderSeccomp() string {
 		codes = append(codes, fmt.Sprintf("`%s` (`%#x`)", c.name, c.code))
 	}
 	fmt.Fprintf(&b, "- **`ioctl`** returns `EPERM` for these request codes: %s.\n", strings.Join(codes, ", "))
-	b.WriteString("- **`tgkill`** and **`tkill`** return `EPERM` unless their first argument is the worker's own PID.\n")
+	fmt.Fprintf(&b, "- **`tgkill`** and **`tkill`** return `EPERM` unless their first argument is the worker's own PID, and **`%s`** is denied outright (below), unless the policy sets `Policy.AllowSignals`. Then none of the three is filtered and Landlock's signal scope decides: a signal reaches only a process in the worker's own sandbox. That needs Landlock ABI %d (Linux %s); on an older kernel a policy that sets it is refused.\n", strings.Join(signalsLeftToLandlock, "`**, **`"), scopeMinABI, scopeMinKernel)
 	fmt.Fprintf(&b, "- **`socket`** is denied outright (below) unless the policy sets `Policy.ProxySocket`. Then it is allowed only for domain `AF_UNIX` (`%d`) with type `SOCK_STREAM` (`%d`), alone or with `SOCK_NONBLOCK` (`%#x`) and `SOCK_CLOEXEC` (`%#x`); any other domain, type or flag returns `EPERM`.\n",
 		afUnix, sockStream, uint32(sockNonblock), uint32(sockCloexec))
 	fmt.Fprintf(&b, "- **`socket`** with `Policy.GPU`: also allowed for `AF_UNIX` with type `SOCK_SEQPACKET` (`%d`) and the same two flags. The NVIDIA library creates one such socket while starting and fails if it cannot.\n", sockSeqpacket)

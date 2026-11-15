@@ -114,6 +114,8 @@ const (
 	netTCPMinABI = 4
 	// scopeMinABI is the first ABI with abstract Unix socket and signal scoping.
 	scopeMinABI = 6
+	// scopeMinKernel is the first Linux release with scopeMinABI.
+	scopeMinKernel = "6.12"
 	// resolveUnixMinABI is the first ABI that mediates connecting to a
 	// pathname Unix socket (Linux 7.1). Policy.ProxySocket needs it: below
 	// this ABI nothing in Landlock or seccomp can tell one Unix socket path

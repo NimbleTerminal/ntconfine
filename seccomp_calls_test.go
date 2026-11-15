@@ -368,6 +368,53 @@ func TestFilterSocketpairAllowsOnlyConnectedUnixPairs(t *testing.T) {
 	}
 }
 
+// AllowSignals changes the verdict for kill, and for tgkill and tkill aimed
+// at another process, and for nothing else. The other ways to send a signal
+// stay refused.
+func TestSignalsFilterChangesOnlyKillTgkillTkill(t *testing.T) {
+	const allow, eperm = uint32(seccompRetAllow), uint32(seccompRetErrno | linuxEPERM)
+	args := [][4]uint32{{0, 0, 0, 0}, {4242, 0, 0, 0}, {9999, 0, 9, 0}, {afUnix, 0, sockStream, 0}, {cloneNewMask, 0, oTruncMask, oTruncMask}, {0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff}}
+	for goarch, audit := range seccompArches {
+		closed, err := buildSeccompProgram(goarch, audit, 4242, filterOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		open, err := buildSeccompProgram(goarch, audit, 4242, filterOptions{signals: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		changed := map[uint32]bool{}
+		for _, name := range []string{"kill", "tgkill", "tkill"} {
+			nr, _, _ := syscallNR(goarch, name)
+			changed[uint32(nr)] = true
+			for _, a := range args {
+				if got := evalSeccompBPF(t, open, uint32(nr), audit, a[0], a[1], a[2], a[3]); got != allow {
+					t.Errorf("%s: %s%v = %#x with AllowSignals, want allow", goarch, name, a, got)
+				}
+			}
+			if got := evalSeccompBPF(t, closed, uint32(nr), audit, 9999, 0, 9, 0); got != eperm {
+				t.Errorf("%s: %s of another process = %#x by default, want EPERM", goarch, name, got)
+			}
+		}
+		for nr := uint32(0); nr < 600; nr++ {
+			if changed[nr] {
+				continue
+			}
+			for _, a := range args {
+				if want, got := evalSeccompBPF(t, closed, nr, audit, a[0], a[1], a[2], a[3]), evalSeccompBPF(t, open, nr, audit, a[0], a[1], a[2], a[3]); got != want {
+					t.Fatalf("%s: syscall %d args %v: %#x with AllowSignals, %#x without", goarch, nr, a, got, want)
+				}
+			}
+		}
+		for _, name := range []string{"rt_sigqueueinfo", "rt_tgsigqueueinfo", "pidfd_send_signal", "pidfd_open", "ptrace"} {
+			nr, _, _ := syscallNR(goarch, name)
+			if got := evalSeccompBPF(t, open, uint32(nr), audit, 9999, 0, 9, 0); got != eperm {
+				t.Errorf("%s: %s = %#x with AllowSignals, want EPERM", goarch, name, got)
+			}
+		}
+	}
+}
+
 func TestDeniedGroupsAreWellFormed(t *testing.T) {
 	seen := map[string]bool{}
 	for _, g := range deniedGroups {

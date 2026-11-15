@@ -55,6 +55,7 @@ func Probe() Support {
 			Available:   true,
 			Mechanism:   MechanismSandboxExec,
 			ProxySocket: true,
+			Signals:     true,
 			GPU:         true,
 			Deprecated:  true,
 			Detail:      "macOS /usr/bin/sandbox-exec (deprecated by Apple; denies network, mach-lookup, /dev/tty, /Users, /private/etc, and unlisted paths)",
@@ -163,6 +164,8 @@ func HelperPolicy(pol Policy) string {
 		w("(allow process-exec %s)", strings.Join(execLiterals, " "))
 	}
 
+	// Policy.AllowSignals changes nothing here: this profile does not let a
+	// worker start another process, so itself is all there is to signal.
 	w("(allow signal (target self))")
 	w("(allow sysctl-read)")
 

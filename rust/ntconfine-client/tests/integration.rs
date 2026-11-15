@@ -16,6 +16,10 @@ fn main() {
         return;
     }
 
+    if args.len() >= 2 && args[1] == "--rust-worker-sleep" {
+        std::thread::sleep(Duration::from_secs(2));
+        return;
+    }
     if args.len() >= 5 && args[1] == "--rust-worker-agent" {
         run_worker_agent(&args[2], &args[3], &args[4]);
         return;
@@ -48,8 +52,24 @@ fn run_worker_agent(write_dir: &str, proxy: &str, other: &str) {
     let target = PathBuf::from(write_dir).join("out.txt");
     let write_new = std::fs::write(&target, b"first version, the longer one").is_ok();
     let overwrite = std::fs::write(&target, b"second").is_ok();
+    // Start a process and stop it, as a shell or a timeout would.
+    let kill_child = match Command::new(std::env::current_exe().unwrap())
+        .args(["--rust-worker-sleep"])
+        .spawn()
+    {
+        Ok(mut child) => {
+            let ok = Command::new("/bin/kill")
+                .arg(child.id().to_string())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            let _ = child.wait();
+            ok.to_string()
+        }
+        Err(_) => "nochild".to_string(),
+    };
     let report = format!(
-        "cwd={cwd} write_new={write_new} overwrite={overwrite} proxy={} other={}\n",
+        "cwd={cwd} write_new={write_new} overwrite={overwrite} proxy={} other={} kill_child={kill_child}\n",
         greeted(proxy),
         greeted(other)
     );
@@ -128,7 +148,21 @@ fn test_rust_agent_policy_fields() {
     //    Unix socket is reachable, the one named "proxy" included.
     let mut pol = base_policy();
     pol.allow_truncate = true;
+    pol.allow_signals = true;
+    pol.exec_paths.push("/bin/kill".to_string());
+    pol.exec_paths.push("/usr/bin/kill".to_string());
     let (report, stderr) = run_agent(pol, Some(&write_dir), [w, p, o]);
+    // With allow_signals a Linux worker can stop a process it started. (A
+    // macOS worker cannot start one at all.)
+    let want_kill = if cfg!(target_os = "linux") {
+        "kill_child=true"
+    } else {
+        "kill_child=nochild"
+    };
+    assert!(
+        report.contains(want_kill),
+        "allow_signals: want {want_kill:?} in report={report:?} stderr={stderr:?}"
+    );
     for want in [
         format!("cwd={w} "),
         "write_new=true".into(),
@@ -157,6 +191,10 @@ fn test_rust_agent_policy_fields() {
     assert!(
         report.contains(want),
         "no allow_truncate: want {want:?} in report={report:?} stderr={stderr:?}"
+    );
+    assert!(
+        !report.contains("kill_child=true"),
+        "no allow_signals, but the worker stopped its child: report={report:?}"
     );
 
     // 3. A proxy socket: the worker reaches it and no other socket. Where the

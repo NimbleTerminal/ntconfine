@@ -74,6 +74,9 @@ func commandWithMode(cfg HelperConfig, ephemeral bool) (*exec.Cmd, Support, *con
 	if cfg.Policy.ProxySocket != "" && sup.Available && !sup.ProxySocket {
 		return nil, Support{}, nil, nil, fmt.Errorf("%w: this system cannot restrict a worker to one proxy socket (%s)", ErrUnavailable, sup.Detail)
 	}
+	if cfg.Policy.AllowSignals && sup.Available && !sup.Signals {
+		return nil, Support{}, nil, nil, fmt.Errorf("%w: this system cannot keep a worker's signals inside its sandbox (%s)", ErrUnavailable, sup.Detail)
+	}
 	// The same holds for the GPU: where it cannot be granted under the
 	// sandbox, the answer is not to run without the sandbox.
 	if cfg.Policy.GPU && sup.Available && !sup.GPU {

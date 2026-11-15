@@ -26,7 +26,7 @@ untrusted queries).
 | File creation, modification, truncation, chmod/chown/xattr/chattr on readable files (unless under `Policy.WritePaths`) | **Speculative execution / CPU side channels** across processes on the same core |
 | Outbound or inbound network connections (`socket`, TCP/UDP, Unix domain sockets), except the one host-owned socket a policy may name in `Policy.ProxySocket` (section 5) and, with `Policy.GPU` on Linux, inbound connections to a socket the worker listens on (section 6) | **Hard kernel RSS/VM enforcement on macOS** (Darwin ignores `setrlimit(RLIMIT_AS)`; macOS hosts must enforce per-request deadlines and payload caps in their IPC protocol) |
 | Terminal escape injection via `/dev/tty` or raw worker `stderr` | |
-| Cross-process signaling (`kill`, `tgkill`, `pidfd_send_signal`) or host FD/memory theft (`pidfd_getfd`, `process_vm_readv`, `ptrace`) | |
+| Signaling any process outside the sandbox (`kill`, `tgkill`, `pidfd_send_signal`), and by default any process but the worker's own first one (section 7), or host FD/memory theft (`pidfd_getfd`, `process_vm_readv`, `ptrace`) | |
 
 ---
 
@@ -162,7 +162,7 @@ Network and IPC rights are handled with no allow rules, so they are denied outri
 - **`clone`** returns `EPERM` if any namespace flag in `0x7e020080` (`CLONE_NEW*`) is set; ordinary thread and process creation is allowed.
 - **`open`** and **`openat`** return `EPERM` if `O_TRUNC` (`0x200`) is set, unless the policy sets `Policy.AllowTruncate` or `Policy.GPU` (the NVIDIA library opens files of its own process that way). Then they and `truncate` are not filtered, and Landlock's truncate right decides per file.
 - **`ioctl`** returns `EPERM` for these request codes: `FS_IOC_SETFLAGS` (`0x40086602`), `FS_IOC32_SETFLAGS` (`0x40046602`), `FS_IOC_FSSETXATTR` (`0x401c5820`), `TIOCSTI` (`0x5412`).
-- **`tgkill`** and **`tkill`** return `EPERM` unless their first argument is the worker's own PID.
+- **`tgkill`** and **`tkill`** return `EPERM` unless their first argument is the worker's own PID, and **`kill`** is denied outright (below), unless the policy sets `Policy.AllowSignals`. Then none of the three is filtered and Landlock's signal scope decides: a signal reaches only a process in the worker's own sandbox. That needs Landlock ABI 6 (Linux 6.12); on an older kernel a policy that sets it is refused.
 - **`socket`** is denied outright (below) unless the policy sets `Policy.ProxySocket`. Then it is allowed only for domain `AF_UNIX` (`1`) with type `SOCK_STREAM` (`1`), alone or with `SOCK_NONBLOCK` (`0x800`) and `SOCK_CLOEXEC` (`0x80000`); any other domain, type or flag returns `EPERM`.
 - **`socket`** with `Policy.GPU`: also allowed for `AF_UNIX` with type `SOCK_SEQPACKET` (`5`) and the same two flags. The NVIDIA library creates one such socket while starting and fails if it cannot.
 - **`socketpair`** is allowed only for `AF_UNIX` with type `SOCK_STREAM` or `SOCK_SEQPACKET` and the same two flags, under every policy. Anything else returns `EPERM`, datagram pairs included: either end of one could address any datagram socket on the machine by path.
@@ -453,7 +453,63 @@ and removing and recreating nodes under `/dev/char`.
 
 ---
 
-## 7. Descriptor, Environment & Lifecycle Hygiene
+## 7. Signals Within the Sandbox: an Opt-In for Workers That Run Programs
+
+By default a Linux worker can signal one process: its own first one. That suits a worker
+that is a single process. A worker that runs other programs is broken by it, in ways found
+by running ordinary tools in the box on Linux 7.0: a shell cannot stop a job, `timeout`
+cannot fire, a Python program cannot terminate a subprocess, and `rsync` hung. A process the
+worker starts cannot even signal itself, which is how `abort()` and thread-directed signals
+in language runtimes work.
+
+`Policy.AllowSignals` lets a worker signal the processes in its own sandbox, and no others.
+The filter stops refusing the calls named in section 3, and Landlock's signal scope, which
+is always on where the kernel has it, decides who can be reached.
+
+### What a worker can and cannot signal with it
+
+Measured from inside a Landlock domain with the signal scope, with the same results on
+Linux 7.0, 7.1.0 and 7.3.4 (aarch64, 2026-11-15):
+
+| Target | Result |
+| --- | --- |
+| Itself, another of its threads, its process group | Allowed |
+| A process it started, and a process that one started | Allowed |
+| A process it started that has since confined itself further | Allowed |
+| The host process that started it | Refused |
+| Any other process of the same user outside the sandbox, by `kill`, `tgkill` or a pidfd | Refused |
+| A worker in another sandbox, the same policy included | Refused |
+| Every process at once (`kill -1`) | Reaches only the sandbox; processes outside were sent a real `SIGTERM` this way in a test and survived |
+| An outside process through asynchronous I/O ownership (`F_SETOWN`) | Not delivered |
+
+`TestAllowSignalsStaysInsideTheSandbox` checks the first, second and the refusals through
+the whole stage on a real kernel; `TestSignalsFilterChangesOnlyKillTgkillTkill` checks in
+the simulator that nothing else about the filter changes.
+
+### What it exposes
+
+- **Every process in the sandbox to every other.** A subverted program in the box can stop
+  or kill the worker's other processes. They are all one trust domain already.
+- **Which process IDs exist on the machine.** A signal to a process outside is refused with
+  one error and a signal to a process ID that does not exist with another. The worker
+  learns nothing else about them.
+- The other ways to send a signal (`rt_sigqueueinfo`, `rt_tgsigqueueinfo`,
+  `pidfd_send_signal`) stay refused.
+
+### Requirements and what is not verified
+
+- **Linux needs the Landlock ABI stated in section 3.** Below it nothing keeps a signal
+  inside the sandbox, so a policy that sets `AllowSignals` is refused: the worker does not
+  start, whatever `AllowUnsandboxed` says. `Support.Signals` reports it. **The refusal has
+  not been run on such a kernel**; none older than 6.12 was available. The check is on the
+  rights the stage actually obtained, so a fallback to an older ABI is refused too.
+- **On macOS it changes nothing.** The profile lets a worker signal itself only, and does
+  not let it start another process, so there is nothing more to allow.
+- Not run on x86-64.
+
+---
+
+## 8. Descriptor, Environment & Lifecycle Hygiene
 
 - **Atomic `CLOEXEC` creation:** Parent-child sockets and spec pipes use
   `SOCK_CLOEXEC` / `O_CLOEXEC` atomically on Linux and hold `syscall.ForkLock`
@@ -478,7 +534,7 @@ and removing and recreating nodes under `/dev/char`.
 
 ---
 
-## 8. Invariant Checklist for Humans and Coding Agents
+## 9. Invariant Checklist for Humans and Coding Agents
 
 When modifying `ntconfine`, verify every item below:
 

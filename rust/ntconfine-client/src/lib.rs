@@ -46,6 +46,12 @@ pub struct Policy {
     /// Which files those are is still decided by `write_paths`. Matches the
     /// Go `Policy.AllowTruncate`.
     pub allow_truncate: bool,
+    /// Lets the worker signal the processes in its own sandbox (itself, the
+    /// processes it starts, and theirs) and nothing outside it. A worker
+    /// that runs other programs on Linux needs it. Enforcement needs
+    /// Landlock ABI 6 (Linux 6.12); on an older kernel the stage refuses to
+    /// start the worker. Matches the Go `Policy.AllowSignals`.
+    pub allow_signals: bool,
     /// Lets the worker use the machine's GPU for computation (Apple silicon,
     /// or the NVIDIA driver on Linux). It exposes the GPU driver to the
     /// worker; see `SECURITY.md` section 6. A policy that sets it must be
@@ -68,6 +74,7 @@ impl Policy {
             max_processes: 0,
             proxy_socket: String::new(),
             allow_truncate: false,
+            allow_signals: false,
             gpu: false,
         }
     }
@@ -368,6 +375,9 @@ impl StageSpec {
         }
         if self.policy.allow_truncate {
             json.push_str(",\"allow_truncate\":true");
+        }
+        if self.policy.allow_signals {
+            json.push_str(",\"allow_signals\":true");
         }
         if self.policy.gpu {
             json.push_str(",\"gpu\":true");
@@ -841,17 +851,18 @@ mod tests {
     #[test]
     fn encode_new_fields_only_when_set() {
         let json = decode(&StageSpec::new("/bin/true", vec![], Policy::default()));
-        for absent in ["proxy_socket", "allow_truncate", "gpu"] {
+        for absent in ["proxy_socket", "allow_truncate", "allow_signals", "gpu"] {
             assert!(!json.contains(absent), "{absent} in {json}");
         }
         let mut pol = Policy::default();
         pol.proxy_socket = "/run/p/\"q\".sock".to_string();
         pol.allow_truncate = true;
+        pol.allow_signals = true;
         pol.gpu = true;
         let json = decode(&StageSpec::new("/bin/true", vec![], pol));
         assert!(
             json.ends_with(
-                r#","proxy_socket":"/run/p/\"q\".sock","allow_truncate":true,"gpu":true}}"#
+                r#","proxy_socket":"/run/p/\"q\".sock","allow_truncate":true,"allow_signals":true,"gpu":true}}"#
             ),
             "{json}"
         );

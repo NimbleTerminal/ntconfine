@@ -203,6 +203,10 @@ type filterOptions struct {
 	unixSeqpacket bool
 	// truncate leaves truncate(2) and O_TRUNC to Landlock.
 	truncate bool
+	// signals leaves kill, tgkill and tkill to Landlock's signal scope,
+	// which keeps them inside the worker's own sandbox. The caller must
+	// have that scope in force.
+	signals bool
 }
 
 // gpuSocketDenied are refused, with EPERM, under a policy that allows the
@@ -219,6 +223,12 @@ type filterOptions struct {
 //
 // With a proxy socket the worker has to connect, and Landlock decides where.
 var gpuSocketDenied = []string{"connect"}
+
+// signalsLeftToLandlock stop being refused when the policy sets
+// AllowSignals, together with the limit on tgkill and tkill. The other ways
+// to send a signal (rt_sigqueueinfo, rt_tgsigqueueinfo, pidfd_send_signal)
+// stay refused: ordinary programs do not need them.
+var signalsLeftToLandlock = []string{"kill"}
 
 // socketServerDenied are refused, with EPERM, under every policy but one
 // that grants the GPU. A worker is given connections, by inheriting them or
@@ -290,6 +300,18 @@ func buildSeccompProgram(goarch string, arch, selfPID uint32, opt filterOptions)
 	f, err := argFilteredSyscalls(goarch)
 	if err != nil {
 		return nil, err
+	}
+	if opt.signals {
+		for _, name := range signalsLeftToLandlock {
+			nr, err := need(name)
+			if err != nil {
+				return nil, err
+			}
+			denied = slices.DeleteFunc(denied, func(d uintptr) bool { return d == nr })
+		}
+		// With no number to match, the block that limits these two to the
+		// stage's own PID lets every call through.
+		f.tgkill, f.tkill = noSyscall, noSyscall
 	}
 	if opt.truncate {
 		if nr, ok, err := syscallNR(goarch, "truncate"); err == nil && ok {

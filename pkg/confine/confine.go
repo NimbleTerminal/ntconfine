@@ -59,6 +59,7 @@ type Support struct {
 	Mechanism   Mechanism
 	LandlockABI int    // 3..10 on Linux when Available (capped at the highest ABI this package handles); 0 elsewhere
 	ProxySocket bool   // true when Policy.ProxySocket can be enforced here (Landlock ABI >= 9, or macOS)
+	Signals     bool   // true when Policy.AllowSignals can be enforced here (Landlock ABI >= 6; on macOS there is nothing to enforce)
 	GPU         bool   // true when Policy.GPU can be granted here (macOS, or Linux with the NVIDIA device nodes present)
 	Deprecated  bool   // true on macOS: Apple deprecated sandbox-exec
 	Detail      string // human-readable summary of enforcement and caveats
@@ -105,6 +106,21 @@ type Policy struct {
 	// files, builds software or runs ordinary tools needs this set. On
 	// macOS it changes nothing.
 	AllowTruncate bool `json:"allow_truncate,omitempty"`
+	// AllowSignals lets the worker send signals to the processes in its own
+	// sandbox: itself, the processes it starts, and theirs. Nothing outside
+	// the sandbox can be signalled, the host included.
+	//
+	// Without it a worker can signal only its own first process, which is
+	// enough for a worker that is a single process. A worker that runs
+	// other programs needs this set: a shell cannot stop a job, a timeout
+	// cannot fire, and a child process cannot even raise a signal in
+	// itself (which is how abort, and the Go runtime, work).
+	//
+	// It matters on Linux and needs Landlock ABI 6 (Linux 6.12); see
+	// Support.Signals. Where a sandbox exists but cannot keep signals
+	// inside it, the worker does not start. On macOS it changes nothing:
+	// a worker there cannot start another process at all.
+	AllowSignals bool `json:"allow_signals,omitempty"`
 	// GPU lets the worker use the machine's GPU for computation. It is off
 	// by default and, when on, grants the least that makes the GPU usable:
 	// on Apple silicon, opening the GPU device and reaching the system's

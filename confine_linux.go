@@ -88,6 +88,7 @@ func Probe() Support {
 			Mechanism:   MechanismLandlock,
 			LandlockABI: capped,
 			ProxySocket: capped >= resolveUnixMinABI,
+			Signals:     capped >= scopeMinABI,
 			GPU:         len(gpuDeviceNodes()) > 0,
 			Deprecated:  false,
 			Detail:      detail,
@@ -153,8 +154,9 @@ func DefaultExecPaths() []string {
 }
 
 type ruleset struct {
-	fd   int
-	mask uint64
+	fd     int
+	mask   uint64
+	scoped uint64
 }
 
 func newRuleset(denyNet bool) (*ruleset, error) {
@@ -181,7 +183,7 @@ func newRuleset(denyNet bool) (*ruleset, error) {
 		}
 		fd, _, errno := syscall.Syscall(sysLandlockCreateRuleset, uintptr(unsafe.Pointer(&attr)), size, 0)
 		if errno == 0 {
-			return &ruleset{fd: int(fd), mask: attr.handledAccessFS}, nil
+			return &ruleset{fd: int(fd), mask: attr.handledAccessFS, scoped: attr.scoped}, nil
 		}
 		if errno == syscall.EINVAL && abi > fallbackABI {
 			abi = fallbackABI
@@ -492,6 +494,12 @@ func RunStagePolicy(pol Policy, workerPath string, workerArgs []string) error {
 			return err
 		}
 	}
+	// The filter below stops refusing kill only because Landlock's signal
+	// scope keeps every signal inside this domain. Without the scope the
+	// worker could signal any process of the user, so it does not start.
+	if pol.AllowSignals && r.scoped&scopeSignal == 0 {
+		return fmt.Errorf("%w: signals within the sandbox need Landlock ABI %d (Linux %s)", ErrUnavailable, scopeMinABI, scopeMinKernel)
+	}
 	if pol.GPU {
 		for _, node := range gpuNodes {
 			if err := r.add(node, accessGPUDevice); err != nil {
@@ -525,6 +533,7 @@ func RunStagePolicy(pol Policy, workerPath string, workerArgs []string) error {
 		unixStream:    pol.ProxySocket != "",
 		unixSeqpacket: pol.GPU,
 		truncate:      pol.AllowTruncate || pol.GPU,
+		signals:       pol.AllowSignals,
 	}); err != nil {
 		fmt.Fprintln(os.Stderr, "ntconfine:", err)
 		os.Exit(1)

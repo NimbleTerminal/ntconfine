@@ -198,11 +198,12 @@ func run(stageBin, workerBin, inputDir string) error {
 
 A worker that runs an agent, a build or a model usually needs more than a decoder does.
 Each of these is off by default, and [`SECURITY.md`](SECURITY.md) says exactly what each
-one grants and exposes (sections 3, 5 and 6).
+one grants and exposes (sections 3, 5, 6 and 7).
 
 | Field | What it allows | Where |
 | --- | --- | --- |
 | `Policy.AllowTruncate` | Overwriting and truncating files under `WritePaths`. Without it the Linux stage refuses every open with `O_TRUNC`, which is how most programs write a file | Matters on Linux; no effect on macOS |
+| `Policy.AllowSignals` | Signalling the processes in the worker's own sandbox: the ones it starts, and a started process signalling itself. Without it a shell cannot stop a job, `timeout` cannot fire, and `abort()` in a child does not work. Nothing outside the sandbox can be signalled either way | Linux 6.12 or later (Landlock ABI 6); refused on older kernels. No effect on macOS, where a worker cannot start a process |
 | `Policy.ProxySocket` | Connecting to one Unix stream socket that the host listens on, and to nothing else. Put the allowlist and any credentials in the host process behind it | macOS; Linux 7.1 or later (Landlock ABI 9). Refused on older kernels |
 | `Policy.GPU` | GPU computation | Apple silicon; Linux with the NVIDIA driver |
 | `HelperConfig.Dir` | The worker's working directory. Required with `Policy.GPU`, and must be a directory the worker may read | Everywhere |
@@ -211,6 +212,7 @@ one grants and exposes (sections 3, 5 and 6).
 pol := ntconfine.DefaultPolicy(workerBin, "/opt/models")
 pol.WritePaths = []string{scratch}
 pol.AllowTruncate = true
+pol.AllowSignals = true
 pol.ProxySocket = "/run/myapp/egress.sock" // the host is already listening here
 pol.GPU = true
 
@@ -238,8 +240,10 @@ Things to know before relying on them:
   because the NVIDIA library needs to. It cannot connect out unless a proxy socket is also
   set. You still list the CUDA library directory, `/etc/ld.so.cache`, `/usr/share/nvidia`
   and the model in `ReadPaths`.
-- **`chmod`, `chown` and `kill` are refused on Linux**, so an installer or a process
-  manager run inside the box will fail there.
+- **Changing a file's mode, owner, timestamps or attributes is refused on Linux**, by any
+  route: `chmod`, `touch`, `cp -p`, `install`, and so `git init` and a compiler's linker,
+  all fail in the box today. Landlock cannot yet confine these calls to the writable paths.
+- **`kill` is refused on Linux unless `AllowSignals` is set.**
 
 ---
 
@@ -274,7 +278,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The agent-workload options above are the fields `allow_truncate`, `proxy_socket` and `gpu`
+The agent-workload options above are the fields `allow_truncate`, `allow_signals`,
+`proxy_socket` and `gpu`
 of `Policy`, and `start_stage_in(stage_bin, &spec, Some(dir))` sets the working directory:
 
 ```rust
