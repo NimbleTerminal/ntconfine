@@ -149,7 +149,7 @@ tasks:
   test-sandbox-linux:
     desc: Run the sandbox tests on a Linux kernel in Docker
     cmds:
-      - docker run --rm -v "$PWD":/src -w /src -e CGO_ENABLED=0 -e NTCONFINE_REQUIRE_SANDBOX=1 --security-opt seccomp=unconfined golang:1.26 go test . -count=1
+      - docker run --rm -v "$PWD":/src -w /src -e CGO_ENABLED=0 -e NT_REQUIRE_SANDBOX=1 --security-opt seccomp=unconfined golang:1.26 go test . -count=1
 
   check:
     desc: vet, security-doc-check, test, wasm, windows, linux, notices-check

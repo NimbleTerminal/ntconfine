@@ -166,8 +166,8 @@ func proxySocketFixture(t *testing.T) (pol Policy, args []string) {
 func TestProxySocketIsTheOnlyWayOut(t *testing.T) {
 	sup := Probe()
 	if !sup.Available {
-		if os.Getenv("NTCONFINE_REQUIRE_SANDBOX") == "1" {
-			t.Fatal("OS enforcement unavailable here (NTCONFINE_REQUIRE_SANDBOX=1)")
+		if os.Getenv("NT_REQUIRE_SANDBOX") == "1" {
+			t.Fatal("OS enforcement unavailable here (NT_REQUIRE_SANDBOX=1)")
 		}
 		t.Skip("OS enforcement unavailable here")
 	}
