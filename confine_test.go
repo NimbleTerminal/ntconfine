@@ -56,6 +56,10 @@ func TestMain(m *testing.M) {
 		_ = conn.Close()
 		os.Exit(0)
 	}
+	if len(os.Args) >= 2 && os.Args[1] == truncateMarker {
+		truncateWorker(os.Args[2:])
+		os.Exit(0)
+	}
 	if len(os.Args) >= 2 && os.Args[1] == proxySocketMarker {
 		proxySocketWorker(os.Args[2:])
 		os.Exit(0)

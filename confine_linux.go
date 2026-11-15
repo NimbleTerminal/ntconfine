@@ -491,7 +491,7 @@ func RunStagePolicy(pol Policy, workerPath string, workerArgs []string) error {
 	// socket(2) stays denied outright unless the policy names a proxy
 	// socket, in which case only Unix stream sockets can be created and the
 	// Landlock rule above decides which one can be reached.
-	if err := denySyscalls(pol.ProxySocket != ""); err != nil {
+	if err := denySyscalls(pol.ProxySocket != "", pol.AllowTruncate); err != nil {
 		fmt.Fprintln(os.Stderr, "ntconfine:", err)
 		os.Exit(1)
 	}

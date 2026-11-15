@@ -157,7 +157,7 @@ Network and IPC rights are handled with no allow rules, so they are denied outri
 - **Architectures:** `amd64` (`AUDIT_ARCH` `0xc000003e`), `arm64` (`AUDIT_ARCH` `0xc00000b7`). A syscall from any other architecture, or with a number at or above `0x40000000` (the x32 ABI), kills the process.
 - **`clone3`** returns `ENOSYS`, so `glibc` falls back to `clone`, whose flags can be inspected.
 - **`clone`** returns `EPERM` if any namespace flag in `0x7e020080` (`CLONE_NEW*`) is set; ordinary thread and process creation is allowed.
-- **`open`** and **`openat`** return `EPERM` if `O_TRUNC` (`0x200`) is set.
+- **`open`** and **`openat`** return `EPERM` if `O_TRUNC` (`0x200`) is set, unless the policy sets `Policy.AllowTruncate`. Then they and `truncate` are not filtered, and Landlock's truncate right decides per file.
 - **`ioctl`** returns `EPERM` for these request codes: `FS_IOC_SETFLAGS` (`0x40086602`), `FS_IOC32_SETFLAGS` (`0x40046602`), `FS_IOC_FSSETXATTR` (`0x401c5820`), `TIOCSTI` (`0x5412`).
 - **`tgkill`** and **`tkill`** return `EPERM` unless their first argument is the worker's own PID.
 - **`socket`** is denied outright (below) unless the policy sets `Policy.ProxySocket`. Then it is allowed only for domain `AF_UNIX` (`1`) with type `SOCK_STREAM` (`1`), alone or with `SOCK_NONBLOCK` (`0x800`) and `SOCK_CLOEXEC` (`0x80000`); any other domain, type or flag returns `EPERM`.

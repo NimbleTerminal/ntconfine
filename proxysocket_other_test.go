@@ -9,3 +9,7 @@ const proxySocketMarker = "nt-helper-proxysocket"
 
 // There is no proxy socket support, and so no worker for it, off Unix.
 func proxySocketWorker([]string) {}
+
+const truncateMarker = "nt-helper-truncate"
+
+func truncateWorker([]string) {}

@@ -15,7 +15,7 @@ var seccompArches = map[string]uint32{"amd64": auditArchX8664, "arm64": auditArc
 func TestStageSeccompProgramDeniesEveryListedSyscall(t *testing.T) {
 	const selfPID = 4242
 	for goarch, audit := range seccompArches {
-		prog, err := buildSeccompProgram(goarch, audit, selfPID, false)
+		prog, err := buildSeccompProgram(goarch, audit, selfPID, false, false)
 		if err != nil {
 			t.Fatalf("%s: %v", goarch, err)
 		}
@@ -69,7 +69,7 @@ const (
 // Without a proxy socket, no socket of any kind can be created.
 func TestDefaultFilterDeniesEverySocket(t *testing.T) {
 	for goarch, audit := range seccompArches {
-		prog, err := buildSeccompProgram(goarch, audit, 4242, false)
+		prog, err := buildSeccompProgram(goarch, audit, 4242, false, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -90,7 +90,7 @@ func TestDefaultFilterDeniesEverySocket(t *testing.T) {
 // exists to connect with.
 func TestProxySocketFilterAllowsOnlyUnixStreamSockets(t *testing.T) {
 	for goarch, audit := range seccompArches {
-		prog, err := buildSeccompProgram(goarch, audit, 4242, true)
+		prog, err := buildSeccompProgram(goarch, audit, 4242, true, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -135,11 +135,11 @@ func TestProxySocketFilterChangesNothingButSocket(t *testing.T) {
 		{0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff},
 	}
 	for goarch, audit := range seccompArches {
-		closed, err := buildSeccompProgram(goarch, audit, 4242, false)
+		closed, err := buildSeccompProgram(goarch, audit, 4242, false, false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		open, err := buildSeccompProgram(goarch, audit, 4242, true)
+		open, err := buildSeccompProgram(goarch, audit, 4242, true, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -189,6 +189,64 @@ func TestProxySocketFilterChangesNothingButSocket(t *testing.T) {
 		}
 		if got := evalSeccompBPF(t, open, uint32(socketNR), uint32(other), afUnix, 0, sockStream, 0); got != seccompRetKill {
 			t.Errorf("%s: socket from a foreign architecture = %#x, want kill", goarch, got)
+		}
+	}
+}
+
+// Allowing truncation changes the verdict for truncate(2) and for open and
+// openat with O_TRUNC, and for nothing else.
+func TestTruncateFilterChangesOnlyTruncation(t *testing.T) {
+	args := [][4]uint32{
+		{0, 0, 0, 0},
+		{0, 0, oTruncMask, oTruncMask},
+		{cloneNewMask, 0, ioctlTiocsti, 0},
+		{4242, 0, ioctlFsSetXattr, oTruncMask},
+		{9999, 1, afUnix, sockStream},
+		{0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff},
+	}
+	for goarch, audit := range seccompArches {
+		closed, err := buildSeccompProgram(goarch, audit, 4242, false, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		open, err := buildSeccompProgram(goarch, audit, 4242, false, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		changed := map[uint32]bool{}
+		for _, name := range []string{"truncate", "open", "openat"} {
+			if nr, ok, _ := syscallNR(goarch, name); ok {
+				changed[uint32(nr)] = true
+			}
+		}
+		for nr := uint32(0); nr < 600; nr++ {
+			for _, a := range args {
+				want := evalSeccompBPF(t, closed, nr, audit, a[0], a[1], a[2], a[3])
+				got := evalSeccompBPF(t, open, nr, audit, a[0], a[1], a[2], a[3])
+				if changed[nr] {
+					if got != seccompRetAllow {
+						t.Errorf("%s: syscall %d args %v = %#x with truncation allowed, want allow", goarch, nr, a, got)
+					}
+				} else if got != want {
+					t.Fatalf("%s: syscall %d args %v: %#x with truncation allowed, %#x without", goarch, nr, a, got, want)
+				}
+			}
+		}
+		// And the default really does refuse them, so the above is a change.
+		openat, _, _ := syscallNR(goarch, "openat")
+		trunc, _, _ := syscallNR(goarch, "truncate")
+		if got := evalSeccompBPF(t, closed, uint32(openat), audit, 0, 0, 0, oTruncMask); got != seccompRetErrno|linuxEPERM {
+			t.Errorf("%s: default openat with O_TRUNC = %#x, want EPERM", goarch, got)
+		}
+		if got := evalSeccompBPF(t, closed, uint32(trunc), audit, 0, 0, 0, 0); got != seccompRetErrno|linuxEPERM {
+			t.Errorf("%s: default truncate = %#x, want EPERM", goarch, got)
+		}
+		// ftruncate was never filtered and other metadata calls still are.
+		for _, name := range []string{"fchmod", "fchown", "setxattr", "io_uring_setup", "unshare"} {
+			nr, _, _ := syscallNR(goarch, name)
+			if got := evalSeccompBPF(t, open, uint32(nr), audit, 0, 0, 0, 0); got != seccompRetErrno|linuxEPERM {
+				t.Errorf("%s: %s = %#x with truncation allowed, want EPERM", goarch, name, got)
+			}
 		}
 	}
 }

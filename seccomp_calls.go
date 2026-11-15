@@ -193,8 +193,10 @@ const (
 // buildSeccompProgram builds the stage filter for goarch. With
 // allowUnixStream false, socket(2) is denied outright. With it true, which
 // is the case only for a policy with a proxy socket, Unix stream sockets may
-// be created and nothing else.
-func buildSeccompProgram(goarch string, arch, selfPID uint32, allowUnixStream bool) ([]sockFilter, error) {
+// be created and nothing else. With allowTruncate true, truncate(2) and
+// opening with O_TRUNC are left to Landlock, which permits them only on
+// files the policy lets the worker write.
+func buildSeccompProgram(goarch string, arch, selfPID uint32, allowUnixStream, allowTruncate bool) ([]sockFilter, error) {
 	denied, err := deniedSyscalls(goarch)
 	if err != nil {
 		return nil, err
@@ -211,6 +213,12 @@ func buildSeccompProgram(goarch string, arch, selfPID uint32, allowUnixStream bo
 	f, err := argFilteredSyscalls(goarch)
 	if err != nil {
 		return nil, err
+	}
+	if allowTruncate {
+		if nr, ok, err := syscallNR(goarch, "truncate"); err == nil && ok {
+			denied = slices.DeleteFunc(denied, func(d uintptr) bool { return d == nr })
+		}
+		f.open, f.openat = noSyscall, noSyscall
 	}
 	return compileSeccompProgram(denied, f.clone, f.clone3, f.open, f.openat, f.ioctl, f.tgkill, f.tkill,
 		unixSocketNR, arch, selfPID, linuxEPERM, linuxENOSYS), nil

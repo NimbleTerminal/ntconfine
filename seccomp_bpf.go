@@ -127,13 +127,18 @@ func compileSeccompProgram(calls []uintptr, cloneNR, clone3NR, openNR, openatNR,
 			sockFilter{Code: bpfRET | bpfK, K: seccompRetAllow},
 		)
 	}
-	prog = append(prog,
-		sockFilter{Code: bpfJMP | bpfJEQ | bpfK, JT: 0, JF: 4, K: openatNR},
-		sockFilter{Code: bpfLD | bpfW | bpfABS, K: seccompOffArg2Lo},
-		sockFilter{Code: bpfJMP | bpfJSET | bpfK, JT: 0, JF: 1, K: oTruncMask},
-		sockFilter{Code: bpfRET | bpfK, K: eperm},
-		sockFilter{Code: bpfRET | bpfK, K: seccompRetAllow},
-	)
+	// openatNR is noSyscall, like openNR, when the policy lets the worker
+	// truncate what it may write. Landlock's truncate right then decides
+	// alone, per file.
+	if openatNR != noSyscall {
+		prog = append(prog,
+			sockFilter{Code: bpfJMP | bpfJEQ | bpfK, JT: 0, JF: 4, K: openatNR},
+			sockFilter{Code: bpfLD | bpfW | bpfABS, K: seccompOffArg2Lo},
+			sockFilter{Code: bpfJMP | bpfJSET | bpfK, JT: 0, JF: 1, K: oTruncMask},
+			sockFilter{Code: bpfRET | bpfK, K: eperm},
+			sockFilter{Code: bpfRET | bpfK, K: seccompRetAllow},
+		)
+	}
 	// Block ioctl(2) commands that mutate inode flags (FS_IOC_SETFLAGS,
 	// FS_IOC32_SETFLAGS, FS_IOC_FSSETXATTR) or inject terminal input (TIOCSTI)
 	// on an O_RDONLY descriptor, while permitting normal fd ioctls (FIONBIO).

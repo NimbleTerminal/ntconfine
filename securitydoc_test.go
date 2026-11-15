@@ -219,7 +219,7 @@ func renderSeccomp() string {
 	fmt.Fprintf(&b, "- **Architectures:** %s. A syscall from any other architecture, or with a number at or above `%#x` (the x32 ABI), kills the process.\n", strings.Join(archList, ", "), uint32(x32Bit))
 	b.WriteString("- **`clone3`** returns `ENOSYS`, so `glibc` falls back to `clone`, whose flags can be inspected.\n")
 	fmt.Fprintf(&b, "- **`clone`** returns `EPERM` if any namespace flag in `%#x` (`CLONE_NEW*`) is set; ordinary thread and process creation is allowed.\n", uint32(cloneNewMask))
-	fmt.Fprintf(&b, "- **`open`** and **`openat`** return `EPERM` if `O_TRUNC` (`%#x`) is set.\n", uint32(oTruncMask))
+	fmt.Fprintf(&b, "- **`open`** and **`openat`** return `EPERM` if `O_TRUNC` (`%#x`) is set, unless the policy sets `Policy.AllowTruncate`. Then they and `truncate` are not filtered, and Landlock's truncate right decides per file.\n", uint32(oTruncMask))
 	var codes []string
 	for _, c := range []struct {
 		name string

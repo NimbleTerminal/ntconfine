@@ -93,6 +93,17 @@ type Policy struct {
 	// macOS; see Support.ProxySocket. Where it cannot be enforced the
 	// worker does not start, unless AllowUnsandboxed is set.
 	ProxySocket string `json:"proxy_socket,omitempty"`
+	// AllowTruncate lets the worker truncate the files it may write: open
+	// them with O_TRUNC, which is how nearly every program writes a file,
+	// and call truncate(2). Which files those are is still decided by
+	// WritePaths; a file the worker may only read cannot be truncated.
+	//
+	// It matters on Linux, where the stage's syscall filter otherwise
+	// refuses every open with O_TRUNC as a second layer behind Landlock.
+	// That suits a worker that only decodes its input. A worker that edits
+	// files, builds software or runs ordinary tools needs this set. On
+	// macOS it changes nothing.
+	AllowTruncate bool `json:"allow_truncate,omitempty"`
 	// GPU lets the worker use the machine's GPU for computation. It is off
 	// by default and, when on, grants the least that makes the GPU usable:
 	// on Apple silicon, opening the GPU device and reaching the system's
