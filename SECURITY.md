@@ -257,6 +257,20 @@ With `Policy.GPU` set, exactly this is added after the last line:
 (allow iokit-open (iokit-user-client-class "AGXDeviceUserClient"))
 (allow mach-lookup (global-name "com.apple.MTLCompilerService"))
 ```
+
+With `Policy.Camera` set, the profile adds these rules. The OS checks camera authorization separately.
+
+```scheme
+(allow device-camera)
+(allow iokit-open-user-client (iokit-user-client-class "RootDomainUserClient"))
+(allow iokit-open-user-client (iokit-user-client-class "IOSurfaceRootUserClient"))
+(allow mach-lookup (global-name "com.apple.tccd"))
+(allow mach-lookup (global-name "com.apple.tccd.system"))
+(allow mach-lookup (global-name "com.apple.applecamerad"))
+(allow mach-lookup (global-name "com.apple.appleh13camerad"))
+(allow mach-lookup (global-name "com.apple.cmio.registerassistantservice"))
+(allow mach-lookup (global-name "com.apple.cmio.registerassistantservice.system-extensions"))
+```
 <!-- END GENERATED:macos-profile -->
 
 ---

@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -170,6 +171,10 @@ type Policy struct {
 	// that a policy behaves the same on both.) Enforcement is available where
 	// Support.GPU says so; elsewhere the worker does not start.
 	GPU bool `json:"gpu,omitempty"`
+	// Camera grants access to macOS camera services, subject to the user's
+	// system camera permission. A compromised worker may use any camera
+	// those services allow. A camera policy requires enforced confinement.
+	Camera bool `json:"camera,omitempty"`
 }
 
 // MaxProxySocketPathBytes is the longest Policy.ProxySocket path accepted. A
@@ -202,6 +207,9 @@ func ValidateCleanAbsPath(path string) error {
 // all paths together are at most MaxPolicyPathBytes bytes, and every path
 // passes ValidateCleanAbsPath.
 func (p Policy) Validate() error {
+	if p.Camera && (runtime.GOOS != "darwin" || p.AllowUnsandboxed) {
+		return errors.New("ntconfine: Camera requires enforced macOS confinement")
+	}
 	if len(p.ExecPaths) == 0 {
 		return errors.New("ntconfine: policy has no executable paths")
 	}

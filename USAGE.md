@@ -148,6 +148,16 @@ func main() {
 Any `*os.File` entries in `HelperConfig.ExtraFiles` are inherited by the worker
 starting at **`fd 4`** (`fd 3` is always the `Helper.Conn` socketpair).
 
+For Linux V4L2 capture, the host opens and validates one `/dev/videoN` device
+read/write, passes it as `ExtraFiles[0]`, and closes its copy after launch.
+The worker can issue device ioctls on the inherited descriptor. Leave the
+camera out of `Policy.ReadPaths` and `Policy.WritePaths`. This works with
+ntconfine v0.2.0.
+
+Set `Policy.Camera` only on macOS when the confined worker needs to discover
+and open a camera through AVFoundation. The user grants camera access through
+macOS privacy controls.
+
 ---
 
 ## 3. Standalone Go Stage Client (`nimbleterminal.dev/ntconfine/pkg/confine`)

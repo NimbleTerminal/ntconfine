@@ -20,5 +20,7 @@ func renderMacOSProfile() *string {
 	added := strings.TrimPrefix(HelperPolicy(pol), base)
 	pol.ProxySocket, pol.GPU = "", true
 	gpu := strings.TrimPrefix(HelperPolicy(pol), base)
-	return ptr("```scheme\n" + base + "```\n\nWith `Policy.ProxySocket` set to `/opt/ntconfine-example/proxy.sock`, exactly this is added after the last line:\n\n```scheme\n" + added + "```\n\nWith `Policy.GPU` set, exactly this is added after the last line:\n\n```scheme\n" + gpu + "```\n")
+	pol.GPU, pol.Camera = false, true
+	camera := strings.TrimPrefix(HelperPolicy(pol), base)
+	return ptr("```scheme\n" + base + "```\n\nWith `Policy.ProxySocket` set to `/opt/ntconfine-example/proxy.sock`, exactly this is added after the last line:\n\n```scheme\n" + added + "```\n\nWith `Policy.GPU` set, exactly this is added after the last line:\n\n```scheme\n" + gpu + "```\n\nWith `Policy.Camera` set, the profile adds these rules. The OS checks camera authorization separately.\n\n```scheme\n" + camera + "```\n")
 }

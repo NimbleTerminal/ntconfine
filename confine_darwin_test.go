@@ -229,3 +229,35 @@ func TestDarwinStageDoesNotLeakPolicyPathsInPs(t *testing.T) {
 		t.Fatalf("stage process leaked ReadPaths entry in ps output: %q", string(out))
 	}
 }
+
+func TestCameraPolicy(t *testing.T) {
+	pol := DefaultPolicy("/bin/true")
+	base := HelperPolicy(pol)
+	pol.Camera = true
+	if err := pol.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	profile := HelperPolicy(pol)
+	if !strings.HasPrefix(profile, base) || strings.Contains(base, "(allow device-camera)") {
+		t.Fatal("camera access must be opt-in")
+	}
+	added := strings.TrimPrefix(profile, base)
+	if !strings.Contains(added, "(allow device-camera)") {
+		t.Fatal("missing camera rule")
+	}
+	for _, class := range []string{"RootDomainUserClient", "IOSurfaceRootUserClient"} {
+		rule := "(allow iokit-open-user-client (iokit-user-client-class " + q(class) + "))"
+		if !strings.Contains(added, rule) || strings.Contains(base, class) {
+			t.Fatalf("camera policy must opt in to %s", class)
+		}
+	}
+	for _, service := range cameraServices {
+		if !strings.Contains(added, "(allow mach-lookup (global-name "+q(service)+"))") {
+			t.Fatalf("missing camera service %s", service)
+		}
+	}
+	pol.AllowUnsandboxed = true
+	if pol.Validate() == nil {
+		t.Fatal("camera policy accepted unsandboxed fallback")
+	}
+}

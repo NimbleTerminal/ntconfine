@@ -225,7 +225,26 @@ func HelperPolicy(pol Policy) string {
 		w("(allow iokit-open (iokit-user-client-class %s))", q(gpuUserClientClass))
 		w("(allow mach-lookup (global-name %s))", q(gpuShaderCompilerService))
 	}
+	if pol.Camera {
+		w("(allow device-camera)")
+		// CoreMediaIO registers for power changes while discovering devices.
+		// Its video sample buffers are shared IOSurfaces.
+		w("(allow iokit-open-user-client (iokit-user-client-class %s))", q("RootDomainUserClient"))
+		w("(allow iokit-open-user-client (iokit-user-client-class %s))", q("IOSurfaceRootUserClient"))
+		for _, service := range cameraServices {
+			w("(allow mach-lookup (global-name %s))", q(service))
+		}
+	}
 	return b.String()
+}
+
+// Camera discovery and capture services from the system App Sandbox camera
+// profile, plus the privacy services responsible for checking authorization.
+var cameraServices = [...]string{
+	"com.apple.tccd", "com.apple.tccd.system",
+	"com.apple.applecamerad", "com.apple.appleh13camerad",
+	"com.apple.cmio.registerassistantservice",
+	"com.apple.cmio.registerassistantservice.system-extensions",
 }
 
 // What a worker needs for GPU computation on Apple silicon. Verified on
