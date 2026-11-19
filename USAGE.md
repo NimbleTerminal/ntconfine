@@ -264,6 +264,10 @@ Things to know before relying on them:
   of other files). The stage refuses to start a worker that inherits one, in `ExtraFiles`
   or as standard input or output; pipes and sockets are fine. Do not send one over the
   connection afterwards either: the stage cannot see that.
+- **`Policy.GPU` together with `ProxySocket` lets a Linux worker listen on a Unix stream
+  socket** under an abstract name, not only on the sequenced-packet kind the NVIDIA
+  library uses. If that matters, leave `ProxySocket` unset and pass the worker a connected
+  socket in `ExtraFiles` instead (`SECURITY.md` section 6).
 - **On Ubuntu, `AllowMetadata` needs a one-time step as root**: install the AppArmor
   profile from `packaging/apparmor/ntconfine-stage`, with the path of your stage binary in
   it. Until then the policy is refused with a message that says so.

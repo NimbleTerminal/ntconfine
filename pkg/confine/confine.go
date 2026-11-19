@@ -94,7 +94,9 @@ type Policy struct {
 	// the worker starts. Enforcement needs Landlock ABI 9 (Linux 7.1) or
 	// macOS; see Support.ProxySocket. Where a sandbox exists but cannot
 	// enforce this the worker does not start, whatever AllowUnsandboxed
-	// says. On Linux the worker also cannot name a socket or listen.
+	// says. On Linux the worker also cannot name a socket or listen,
+	// unless the policy grants the GPU as well: then it can do both, on a
+	// stream socket too (SECURITY.md section 6).
 	//
 	// On macOS the socket must be outside every WritePaths entry once
 	// symbolic links are resolved; a policy where it is not is refused when

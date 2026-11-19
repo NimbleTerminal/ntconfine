@@ -305,7 +305,10 @@ key and cannot name a destination the host does not forward.
 - Creating any socket that is not a Unix stream socket: no TCP, UDP, raw, netlink, packet
   or vsock socket exists for the worker to use.
 - Listening, and giving a socket a name of its own, whether a socket file or (Linux) an
-  abstract name.
+  abstract name. **One exception, on Linux: a policy that also grants the GPU.** The
+  NVIDIA library has to name a socket and listen, the filter cannot see which kind of
+  socket is being named, and so a worker with both can name a stream socket and listen on
+  it. Section 6 says what that exposes and how to avoid it.
 - Creating a datagram socket by any route, a connected pair included.
 - `io_uring`, namespaces and everything else in sections 3 and 4, unchanged.
 
@@ -430,6 +433,14 @@ by seccomp.
   program on the machine expects to find a service at. And whatever connects can exchange
   data, and file descriptors, with the worker. This is not closed; the filter cannot see
   which name is bound.
+- **With a proxy socket as well, the name can be a stream one.** The filter cannot see
+  which kind of socket is bound either. With the GPU alone the worker can create only a
+  sequenced-packet socket, a kind almost nothing else uses. With a proxy socket too it can
+  create stream sockets, and so take an abstract *stream* name, the kind ordinary programs
+  connect to, and listen on it. Its way out is still the one proxy socket. A host that
+  needs the GPU and a way out and cannot accept this can leave `ProxySocket` unset and
+  hand the worker an already connected socket in `HelperConfig.ExtraFiles`: the worker
+  then cannot create a stream socket at all. This is not closed either.
 
 Verified on Linux 7.0 (aarch64, NVIDIA GB10, Landlock ABI 8) by ntbrainbox's
 `TestLiveConfinedDS4`: an 87 GB model loaded and ran a turn with tool calls inside the
