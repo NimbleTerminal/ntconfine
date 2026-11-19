@@ -168,14 +168,14 @@ Network and IPC rights are handled with no allow rules, so they are denied outri
 - **`socketpair`** is allowed only for `AF_UNIX` with type `SOCK_STREAM` or `SOCK_SEQPACKET` and the same two flags, under every policy. Anything else returns `EPERM`, datagram pairs included: either end of one could address any datagram socket on the machine by path.
 - **`bind`** and **`listen`** return `EPERM` under every policy except one that sets `Policy.GPU`, so a worker cannot give a socket a name or start listening on one. The NVIDIA library names a socket of its own and listens on it while starting, and fails if it cannot.
 - **`connect`** with `Policy.GPU` and no `Policy.ProxySocket`: returns `EPERM`, so the socket that policy allows cannot be connected to anything, on any kernel.
-- **Filesystem metadata mutation** (the group below) is denied outright unless the policy sets `Policy.AllowMetadata`. Then these are not filtered: `chmod`, `fchmod`, `fchmodat`, `fchmodat2`, `chown`, `lchown`, `fchown`, `fchownat`, `utime`, `utimes`, `futimesat`, `utimensat`, `setxattr`, `lsetxattr`, `fsetxattr`, `removexattr`, `lremovexattr`, `fremovexattr`. The stage has first made every mount read-only but the writable paths (section 8), so the kernel refuses them everywhere else. `truncate` is not among them; `openat2` is released as well if the policy also sets `Policy.AllowTruncate`.
+- **Filesystem metadata mutation** (the group below) is denied outright unless the policy sets `Policy.AllowMetadata`. Then these are not filtered: `chmod`, `fchmod`, `fchmodat`, `fchmodat2`, `chown`, `lchown`, `fchown`, `fchownat`, `utime`, `utimes`, `futimesat`, `utimensat`, `setxattr`, `lsetxattr`, `fsetxattr`, `setxattrat`, `removexattr`, `lremovexattr`, `fremovexattr`, `removexattrat`. The stage has first made every mount read-only but the writable paths (section 8), so the kernel refuses them everywhere else. `truncate` is not among them; `openat2` is released as well if the policy also sets `Policy.AllowTruncate`.
 - With `Policy.AllowMetadata`, `chmod`, `fchmod`, `fchmodat`, `fchmodat2` still return `EPERM` for a mode with a set-ID bit (`06000`, `S_ISUID` and `S_ISGID`).
 - **Denied with `EPERM`:**
   - **Network and IPC:** `socket`, `openat2`.
   - **Cross-process signals and FD/memory inspection:** `kill`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `pidfd_send_signal`, `pidfd_open`, `pidfd_getfd`, `process_vm_readv`, `process_vm_writev`, `process_madvise`, `ptrace`, `kcmp`.
-  - **Namespaces, mounts, and root changes:** `unshare`, `setns`, `mount`, `umount2`, `pivot_root`, `chroot`, `open_tree`, `move_mount`, `fsopen`, `fsconfig`, `fsmount`, `fspick`, `mount_setattr`.
+  - **Namespaces, mounts, and root changes:** `unshare`, `setns`, `mount`, `umount2`, `pivot_root`, `chroot`, `open_tree`, `move_mount`, `fsopen`, `fsconfig`, `fsmount`, `fspick`, `mount_setattr`, `open_tree_attr`.
   - **Kernel attack surface and keyrings:** `init_module`, `finit_module`, `bpf`, `io_uring_setup`, `io_uring_enter`, `io_uring_register`, `userfaultfd`, `perf_event_open`, `kexec_load`, `kexec_file_load`, `keyctl`, `add_key`, `request_key`.
-  - **Filesystem metadata mutation:** `truncate`, `chmod`, `fchmod`, `fchmodat`, `fchmodat2`, `chown`, `lchown`, `fchown`, `fchownat`, `utime`, `utimes`, `futimesat`, `utimensat`, `setxattr`, `lsetxattr`, `fsetxattr`, `removexattr`, `lremovexattr`, `fremovexattr`.
+  - **Filesystem metadata mutation:** `truncate`, `chmod`, `fchmod`, `fchmodat`, `fchmodat2`, `chown`, `lchown`, `fchown`, `fchownat`, `utime`, `utimes`, `futimesat`, `utimensat`, `setxattr`, `lsetxattr`, `fsetxattr`, `setxattrat`, `removexattr`, `lremovexattr`, `fremovexattr`, `removexattrat`, `file_setattr`.
 - **Not present on `arm64`** (the kernel has no such syscall there): `chmod`, `chown`, `lchown`, `utime`, `utimes`, `futimesat`.
 <!-- END GENERATED:seccomp -->
 
@@ -533,7 +533,12 @@ attributes at all, even on a file it may write. Landlock does not mediate those 
 `chown` and `setxattr` on a file outside every writable path all succeeded), so the filter
 refuses them everywhere. Running ordinary tools in the box showed the cost: `touch`,
 `chmod`, `cp -p`, `install`, `tar`, `make`, a compiler's linker, Python's file copying and
-`git init` all fail.
+`git init` all fail. The forms of these calls that newer kernels have added are refused
+with the rest (the list is in the generated region of section 3; the filter allows what it
+does not list, so each new one has to be added). `TestWithoutAllowMetadataLinuxRefusesIt`
+tries them on a real kernel: on Linux 7.0.14, before they were listed, a worker under the
+default policy set and removed an extended attribute and set a file attribute on a file
+outside every writable path.
 
 `Policy.AllowMetadata` lets a worker make those changes to what it may write and to
 nothing else.

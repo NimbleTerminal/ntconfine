@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 // The stage of a worker with AllowMetadata is two processes: one that stays
@@ -129,6 +130,11 @@ func platformMetadataEscapes(dir, outside string) map[string]error {
 		"out_umount":     syscall.Unmount(dir, syscall.MNT_DETACH),
 		"out_unshare":    syscall.Unshare(syscall.CLONE_NEWNS),
 	}
+	// The same change through the calls Linux added in 6.13 and 6.17. A
+	// kernel without them answers ENOSYS, which is a refusal too.
+	out["out_setxattrat"] = setxattrat(outside, "user.ntconfine", []byte("1"))
+	out["out_removexattrat"] = removexattrat(outside, "user.ntconfine")
+	out["out_file_setattr"] = fileSetattrNoDump(outside)
 	// A new file elsewhere on a writable-by-permission directory.
 	out["out_create_sibling"] = os.WriteFile(filepath.Join(filepath.Dir(outside), "new.txt"), []byte("x"), 0o600)
 	// "false: none" is the wanted answer: no capability is left.
@@ -143,6 +149,48 @@ func platformMetadataEscapes(dir, outside string) map[string]error {
 		}
 	}
 	return out
+}
+
+const atFDCWDTest = ^uintptr(99) // -100
+
+// setxattrat(2), Linux 6.13: setxattr by directory descriptor and path.
+func setxattrat(path, name string, value []byte) error {
+	p, _ := syscall.BytePtrFromString(path)
+	n, _ := syscall.BytePtrFromString(name)
+	args := struct {
+		value uint64
+		size  uint32
+		flags uint32
+	}{uint64(uintptr(unsafe.Pointer(&value[0]))), uint32(len(value)), 0}
+	if _, _, errno := syscall.Syscall6(463, atFDCWDTest, uintptr(unsafe.Pointer(p)), 0, uintptr(unsafe.Pointer(n)), uintptr(unsafe.Pointer(&args)), unsafe.Sizeof(args)); errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+// removexattrat(2), Linux 6.13.
+func removexattrat(path, name string) error {
+	p, _ := syscall.BytePtrFromString(path)
+	n, _ := syscall.BytePtrFromString(name)
+	if _, _, errno := syscall.Syscall6(466, atFDCWDTest, uintptr(unsafe.Pointer(p)), 0, uintptr(unsafe.Pointer(n)), 0, 0); errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+// fileSetattrNoDump sets the no-dump flag with file_setattr(2), Linux 6.17,
+// which an owner may do to its own file.
+func fileSetattrNoDump(path string) error {
+	p, _ := syscall.BytePtrFromString(path)
+	const fsXflagNodump = 0x80
+	attr := struct {
+		xflags                                uint64
+		extsize, nextents, projid, cowextsize uint32
+	}{xflags: fsXflagNodump}
+	if _, _, errno := syscall.Syscall6(469, atFDCWDTest, uintptr(unsafe.Pointer(p)), uintptr(unsafe.Pointer(&attr)), unsafe.Sizeof(attr), 0, 0); errno != 0 {
+		return errno
+	}
+	return nil
 }
 
 const metadataFDMarker = "nt-helper-metadata-fd"

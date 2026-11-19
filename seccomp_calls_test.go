@@ -497,6 +497,48 @@ func TestMetadataFilterChangesOnlyMetadataCalls(t *testing.T) {
 	}
 }
 
+// The calls Linux added after fchmodat2 that change a file without opening it:
+// setxattrat and removexattrat (6.13), and file_setattr (6.17), the twin of an
+// ioctl the filter refuses. Landlock mediates none of them, so the filter
+// must refuse them as it refuses their older forms. open_tree_attr (6.15) is
+// open_tree with a mount change attached. The numbers are literals from the
+// kernel's tables, the same on both architectures.
+func TestFilterRefusesTheNewerMetadataCalls(t *testing.T) {
+	const allow, eperm = uint32(seccompRetAllow), uint32(seccompRetErrno | linuxEPERM)
+	xattrat := map[string]uint32{"setxattrat": 463, "removexattrat": 466}
+	always := map[string]uint32{"open_tree_attr": 467, "file_setattr": 469}
+	for goarch, audit := range seccompArches {
+		for _, c := range []struct {
+			name        string
+			opt         filterOptions
+			wantXattrat uint32
+		}{
+			{"default", filterOptions{}, eperm},
+			{"truncate", filterOptions{truncate: true}, eperm},
+			{"proxy socket", filterOptions{unixStream: true}, eperm},
+			{"gpu", filterOptions{unixSeqpacket: true, truncate: true}, eperm},
+			{"signals", filterOptions{signals: true}, eperm},
+			// With AllowMetadata the read-only mounts decide, as for setxattr.
+			{"metadata", filterOptions{metadata: true}, allow},
+		} {
+			prog, err := buildSeccompProgram(goarch, audit, 4242, c.opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for name, nr := range xattrat {
+				if got := evalSeccompBPF(t, prog, nr, audit, 0, 0, 0, 0); got != c.wantXattrat {
+					t.Errorf("%s, %s policy: %s (%d) = %#x, want %#x", goarch, c.name, name, nr, got, c.wantXattrat)
+				}
+			}
+			for name, nr := range always {
+				if got := evalSeccompBPF(t, prog, nr, audit, 0, 0, 0, 0); got != eperm {
+					t.Errorf("%s, %s policy: %s (%d) = %#x, want EPERM", goarch, c.name, name, nr, got)
+				}
+			}
+		}
+	}
+}
+
 func TestDeniedGroupsAreWellFormed(t *testing.T) {
 	seen := map[string]bool{}
 	for _, g := range deniedGroups {

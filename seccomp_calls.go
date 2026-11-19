@@ -35,7 +35,7 @@ var deniedGroups = []deniedGroup{
 	{"Namespaces, mounts, and root changes", []string{
 		"unshare", "setns", "mount", "umount2", "pivot_root", "chroot",
 		"open_tree", "move_mount", "fsopen", "fsconfig", "fsmount", "fspick",
-		"mount_setattr",
+		"mount_setattr", "open_tree_attr",
 	}},
 	{"Kernel attack surface and keyrings", []string{
 		"init_module", "finit_module", "bpf",
@@ -44,14 +44,17 @@ var deniedGroups = []deniedGroup{
 		"keyctl", "add_key", "request_key",
 	}},
 	// These mutate file metadata without opening the file, which Landlock
-	// cannot mediate.
+	// cannot mediate. The filter allows what it does not list, so every call
+	// a new kernel adds to this family has to be added here: setxattrat and
+	// removexattrat came with Linux 6.13, file_setattr with 6.17.
 	{"Filesystem metadata mutation", []string{
 		"truncate",
 		"chmod", "fchmod", "fchmodat", "fchmodat2",
 		"chown", "lchown", "fchown", "fchownat",
 		"utime", "utimes", "futimesat", "utimensat",
-		"setxattr", "lsetxattr", "fsetxattr",
-		"removexattr", "lremovexattr", "fremovexattr",
+		"setxattr", "lsetxattr", "fsetxattr", "setxattrat",
+		"removexattr", "lremovexattr", "fremovexattr", "removexattrat",
+		"file_setattr", // FS_IOC_FSSETXATTR, which the ioctl filter refuses, by path
 	}},
 }
 
@@ -84,6 +87,8 @@ var syscallTable = map[string]map[string]uintptr{
 		"fsopen": 430, "fsconfig": 431, "fsmount": 432, "fspick": 433,
 		"pidfd_open": 434, "clone3": 435, "openat2": 437, "pidfd_getfd": 438,
 		"process_madvise": 440, "mount_setattr": 442, "fchmodat2": 452,
+		"setxattrat": 463, "removexattrat": 466, "open_tree_attr": 467,
+		"file_setattr": 469,
 	},
 	"arm64": {
 		"setxattr": 5, "lsetxattr": 6, "fsetxattr": 7, "removexattr": 14,
@@ -104,6 +109,8 @@ var syscallTable = map[string]map[string]uintptr{
 		"fsopen": 430, "fsconfig": 431, "fsmount": 432, "fspick": 433,
 		"pidfd_open": 434, "clone3": 435, "openat2": 437, "pidfd_getfd": 438,
 		"process_madvise": 440, "mount_setattr": 442, "fchmodat2": 452,
+		"setxattrat": 463, "removexattrat": 466, "open_tree_attr": 467,
+		"file_setattr": 469,
 	},
 }
 
@@ -236,8 +243,8 @@ var metadataLeftToMounts = []string{
 	"chmod", "fchmod", "fchmodat", "fchmodat2",
 	"chown", "lchown", "fchown", "fchownat",
 	"utime", "utimes", "futimesat", "utimensat",
-	"setxattr", "lsetxattr", "fsetxattr",
-	"removexattr", "lremovexattr", "fremovexattr",
+	"setxattr", "lsetxattr", "fsetxattr", "setxattrat",
+	"removexattr", "lremovexattr", "fremovexattr", "removexattrat",
 }
 
 // chmodModeArg gives, for each call that sets a file's mode, the offset of
