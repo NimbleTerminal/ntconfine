@@ -6,6 +6,7 @@ package ntconfine
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -207,6 +208,10 @@ func HelperPolicy(pol Policy) string {
 	// Explicit denies last, so they hold even if a caller lists /dev or a
 	// parent directory in ReadPaths or WritePaths.
 	w("(deny file-read* file-write* (literal \"/dev/tty\"))")
+	// Nor may a worker write where profiles like this one are kept, which is
+	// under the temporary directory a policy may well make writable. A worker
+	// that could would replace the profile the next one starts under.
+	w("(deny file-write* (regex #\"%s\"))", profileDirPattern)
 	w("(deny network*)")
 	if pol.ProxySocket != "" {
 		// The one exception to the line above, and it must come after it:
@@ -286,13 +291,49 @@ func resolveProxySocket(path string) string {
 	}
 }
 
+// profileDirPattern matches every directory this package keeps profiles in,
+// wherever the temporary directory is, and everything inside one. Every
+// profile denies writing to what it matches, so each profile file must be
+// created inside such a directory: sharedProfileDir or the stage's.
+const profileDirPattern = `/ntconfine-sbpl-[^/]+(/|$)`
+
 var sharedProfileDir = sync.OnceValues(func() (string, error) {
 	return os.MkdirTemp("", "ntconfine-sbpl-*")
 })
 
+// cachedProfile returns a file in dir, named after sbpl, that holds sbpl. A
+// file already there is used only if it holds exactly that.
+func cachedProfile(dir, sbpl string) (string, error) {
+	sum := sha256.Sum256([]byte(sbpl))
+	name := filepath.Join(dir, hex.EncodeToString(sum[:16])+".sb")
+	if have, err := os.ReadFile(name); err == nil && string(have) == sbpl {
+		return name, nil
+	}
+	f, err := os.CreateTemp(dir, "sbpl-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmp := f.Name()
+	_, werr := f.WriteString(sbpl)
+	cerr := f.Close()
+	if err := errors.Join(werr, cerr); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	if err := os.Rename(tmp, name); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	return name, nil
+}
+
 func writeProfileFile(sbpl string, ephemeral bool) (string, func(), error) {
+	dir, err := sharedProfileDir()
+	if err != nil {
+		return "", nil, err
+	}
 	if ephemeral {
-		f, err := os.CreateTemp("", "ntconfine-*.sb")
+		f, err := os.CreateTemp(dir, "worker-*.sb")
 		if err != nil {
 			return "", nil, err
 		}
@@ -313,21 +354,9 @@ func writeProfileFile(sbpl string, ephemeral bool) (string, func(), error) {
 		}
 		return name, func() { _ = os.Remove(name) }, nil
 	}
-	dir, err := sharedProfileDir()
+	name, err := cachedProfile(dir, sbpl)
 	if err != nil {
 		return "", nil, err
-	}
-	sum := sha256.Sum256([]byte(sbpl))
-	name := filepath.Join(dir, hex.EncodeToString(sum[:16])+".sb")
-	if _, err := os.Stat(name); os.IsNotExist(err) {
-		tmp := name + ".tmp"
-		if err := os.WriteFile(tmp, []byte(sbpl), 0o600); err != nil {
-			return "", nil, err
-		}
-		if err := os.Rename(tmp, name); err != nil {
-			_ = os.Remove(tmp)
-			return "", nil, err
-		}
 	}
 	return name, func() {}, nil
 }
@@ -386,20 +415,7 @@ func stageProfilePath(sbpl string) (string, error) {
 	if err := os.MkdirAll(dir, 0o700); err == nil {
 		if st, statErr := os.Lstat(dir); statErr == nil && st.IsDir() && st.Mode().Perm() == 0o700 {
 			if raw, ok := st.Sys().(*syscall.Stat_t); ok && int(raw.Uid) == os.Geteuid() {
-				sum := sha256.Sum256([]byte(sbpl))
-				name := filepath.Join(dir, hex.EncodeToString(sum[:16])+".sb")
-				if _, err := os.Stat(name); os.IsNotExist(err) {
-					if tmpFile, err := os.CreateTemp(dir, "sbpl-*.tmp"); err == nil {
-						tmpName := tmpFile.Name()
-						_ = tmpFile.Chmod(0o600)
-						_, werr := tmpFile.WriteString(sbpl)
-						cerr := tmpFile.Close()
-						if werr == nil && cerr == nil && os.Rename(tmpName, name) == nil {
-							return name, nil
-						}
-						_ = os.Remove(tmpName)
-					}
-				} else if err == nil {
+				if name, err := cachedProfile(dir, sbpl); err == nil {
 					return name, nil
 				}
 			}

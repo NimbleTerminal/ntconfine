@@ -187,9 +187,21 @@ On macOS, `ntconfine` generates a Seatbelt (`(version 1)`) profile via
 `HelperPolicy(pol)` and executes `/usr/bin/sandbox-exec -f <profilePath>`:
 
 1. **No policy paths in `argv`:** Both `StartHelper`/`Command` and
-   `RunStagePolicy` write the SBPL profile to a `0600` file in `os.TempDir()` and
-   pass `-f <profilePath>` (never `-p <sbpl>`), so allowed paths are not exposed
-   in `ps` / `sysctl kern.procargs2`.
+   `RunStagePolicy` write the SBPL profile to a `0600` file in a directory of
+   their own under `os.TempDir()` and pass `-f <profilePath>` (never `-p <sbpl>`),
+   so allowed paths are not exposed in `ps` / `sysctl kern.procargs2`.
+   **No worker can write a profile.** A policy may well make the temporary
+   directory writable, and a worker that could write there would replace the
+   profile the next worker starts under with one that allows everything. Every
+   profile therefore denies writing to the profile directories, whatever
+   `WritePaths` says (the last file rule in the example profile below), and a
+   cached profile is used again only if it still holds exactly what was asked
+   for. Against the real sandbox, with the whole temporary directory writable,
+   a worker fails to change, replace, remove or add a profile or to move the
+   directory aside, and the next worker is still confined
+   (`TestDarwinWorkerCannotChangeACachedProfile`,
+   `TestDarwinWorkerCannotChangeAStartHelperProfile`,
+   `TestDarwinWorkerCannotChangeAStageProfile`, macOS 27.2, 2026-11-18).
 2. **`dyld-support.sb`, never `system.sb`:** Importing Apple's `system.sb` grants
    high-specificity `allow` rules for `com.apple.cfprefsd.*`, POSIX shared
    memory, `/private/var/run/syslog`, `/usr/share`, `/Library/Preferences`,
@@ -242,6 +254,7 @@ a directory is emitted as `(subpath ...)` where this example shows `(literal ...
 (allow file-read* file-write* file-test-existence (literal "/dev/null"))
 (allow file-read* file-test-existence (literal "/dev/urandom") (literal "/dev/random"))
 (deny file-read* file-write* (literal "/dev/tty"))
+(deny file-write* (regex #"/ntconfine-sbpl-[^/]+(/|$)"))
 (deny network*)
 ```
 
