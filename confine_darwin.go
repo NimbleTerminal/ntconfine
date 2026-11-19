@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"unsafe"
 
 	"nimbleterminal.dev/ntconfine/pkg/confine"
 )
@@ -272,23 +273,100 @@ func MetadataAvailable(HelperConfig) error {
 	return nil
 }
 
-// resolveProxySocket returns path with the symlinks in its directory
-// resolved (on macOS /tmp and /var are symlinks into /private), leaving the
-// final element as given. Where part of the directory does not exist yet,
-// the part that does is resolved and the rest kept as written.
-func resolveProxySocket(path string) string {
+const (
+	darwinMaxPathLen    = 1024
+	darwinCaseSensitive = 11 // _PC_CASE_SENSITIVE from <unistd.h>
+)
+
+// canonicalExistingPath resolves symlinks and on-disk APFS casing for an
+// existing path via F_GETPATH, falling back to filepath.EvalSymlinks.
+func canonicalExistingPath(path string) (string, bool) {
+	if fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC, 0); err == nil {
+		var buf [darwinMaxPathLen]byte
+		_, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETPATH, uintptr(unsafe.Pointer(&buf[0])))
+		_ = syscall.Close(fd)
+		if errno == 0 {
+			if n := strings.IndexByte(string(buf[:]), 0); n > 0 {
+				return string(buf[:n]), true
+			}
+		}
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved, true
+	}
+	return "", false
+}
+
+// resolveDarwinPath resolves the deepest existing prefix of path (symlinks
+// and on-disk casing), returning the reassembled path and the resolved
+// existing directory so callers can query its filesystem attributes.
+func resolveDarwinPath(path string) (resolved, existingDir string) {
 	path = filepath.Clean(path)
 	dir, rest := filepath.Dir(path), filepath.Base(path)
 	for {
-		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
-			return filepath.Join(resolved, rest)
+		if canon, ok := canonicalExistingPath(dir); ok {
+			return filepath.Join(canon, rest), canon
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return path
+			return path, "/"
 		}
 		dir, rest = parent, filepath.Join(filepath.Base(dir), rest)
 	}
+}
+
+// resolveProxySocket returns path with the symlinks and on-disk casing in its
+// directory resolved (on macOS /tmp and /var are symlinks into /private),
+// leaving the final element as given. Where part of the directory does not
+// exist yet, the part that does is resolved and the rest kept as written.
+func resolveProxySocket(path string) string {
+	resolved, _ := resolveDarwinPath(path)
+	return resolved
+}
+
+// proxySocketOutsideWritePaths refuses a policy whose proxy socket lies in a
+// writable path once both are resolved as the profile resolves them, taking
+// case-insensitive APFS volumes into account. Policy.Validate compares the
+// paths as written, which a symlink or mismatched case defeats (/tmp/x and
+// /private/tmp/X name one directory on default APFS). The profile allows the
+// connection by path, so a worker that can write there can rename another
+// socket onto the name and connect to that instead.
+func proxySocketOutsideWritePaths(pol Policy) error {
+	if pol.ProxySocket == "" {
+		return nil
+	}
+	socket, socketBase := resolveDarwinPath(pol.ProxySocket)
+	socketCaseFold := false
+	if cs, err := syscall.Pathconf(socketBase, darwinCaseSensitive); err == nil && cs == 0 {
+		socketCaseFold = true
+	}
+	for _, w := range pol.WritePaths {
+		if w == "" {
+			continue
+		}
+		var resolved, writeBase string
+		if canon, ok := canonicalExistingPath(w); ok {
+			resolved, writeBase = canon, canon
+		} else {
+			resolved, writeBase = resolveDarwinPath(w)
+		}
+		caseFold := socketCaseFold
+		if !caseFold {
+			if cs, err := syscall.Pathconf(writeBase, darwinCaseSensitive); err == nil && cs == 0 {
+				caseFold = true
+			}
+		}
+		prefix := strings.TrimSuffix(resolved, "/") + "/"
+		inside := socket == resolved || strings.HasPrefix(socket, prefix)
+		if !inside && caseFold {
+			inside = strings.EqualFold(socket, resolved) ||
+				(len(socket) >= len(prefix) && strings.EqualFold(socket[:len(prefix)], prefix))
+		}
+		if inside {
+			return fmt.Errorf("ntconfine: proxy socket %q is inside the writable path %q (both resolve under %q)", pol.ProxySocket, w, resolved)
+		}
+	}
+	return nil
 }
 
 // profileDirPattern matches every directory this package keeps profiles in,
@@ -365,6 +443,9 @@ func helperCommand(cfg HelperConfig, workerPath string, ephemeral bool) (*exec.C
 	pol := cfg.Policy
 	if !slices.Contains(pol.ExecPaths, workerPath) {
 		pol.ExecPaths = append(slices.Clone(pol.ExecPaths), workerPath)
+	}
+	if err := proxySocketOutsideWritePaths(pol); err != nil {
+		return nil, nil, err
 	}
 	profilePath, cleanup, err := writeProfileFile(HelperPolicy(pol), ephemeral)
 	if err != nil {
@@ -447,6 +528,9 @@ func RunStagePolicy(pol Policy, workerPath string, workerArgs []string) error {
 	}
 	if !slices.Contains(pol.ExecPaths, resolvedWorker) {
 		pol.ExecPaths = append(slices.Clone(pol.ExecPaths), resolvedWorker)
+	}
+	if err := proxySocketOutsideWritePaths(pol); err != nil {
+		return err
 	}
 	profilePath, err := stageProfilePath(HelperPolicy(pol))
 	if err != nil {

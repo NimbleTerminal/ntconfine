@@ -337,10 +337,15 @@ The exact rules are in the generated regions of sections 2, 3 and 4, rendered fr
 - On Linux the rule belongs to the socket file that exists at that moment. If the host
   removes the socket and creates it again, a running worker can no longer reach it: the
   failure is closed, and the worker has to be restarted.
-- The check that the socket is outside `WritePaths` compares the paths as written, without
-  resolving symbolic links, so give both in their resolved form. On Linux a worker that
-  could replace the socket file would only lose its own access, for the reason above. On
-  macOS the rule names a path, and what a worker could do there has not been tested.
+- `Policy.Validate` compares the socket with `WritePaths` as written, without resolving
+  symbolic links. On macOS the rule names a path, so starting a worker compares the two
+  again as the profile resolves them (`/tmp` is `/private/tmp`) and refuses a policy whose
+  socket lies in a writable path
+  (`TestDarwinProxySocketInsideAWritablePathBySymlinkIsRefused`). The reason, tried
+  against the real sandbox on macOS 27.2 (2026-11-18): a worker that can write the
+  socket's directory can rename another Unix socket onto the name, and its connection then
+  reaches that socket. On Linux a worker that
+  could replace the socket file would only lose its own access, for the reason above.
 - An older `ntconfine-stage` that does not know the field ignores it, and the worker gets
   no network: the failure is closed.
 

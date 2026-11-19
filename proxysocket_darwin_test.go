@@ -6,12 +6,16 @@
 package ntconfine
 
 import (
+	"bufio"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+
+	"nimbleterminal.dev/ntconfine/pkg/confine"
 )
 
 // greeter listens on a Unix socket and sends each client a line naming itself.
@@ -144,5 +148,78 @@ func TestDarwinProxySocketIsTheOnlyWayOut(t *testing.T) {
 func TestDarwinProbeReportsProxySocketSupport(t *testing.T) {
 	if sup := Probe(); sup.Available && !sup.ProxySocket {
 		t.Errorf("Probe = %+v; macOS with sandbox-exec can pin a proxy socket", sup)
+	}
+}
+
+// The profile grants the worker its writable paths and its proxy socket by
+// their real paths, so "the socket is outside every writable path" has to be
+// judged on real paths too. /tmp is a symlink to /private/tmp: a host that
+// spells one of the two the other way must be refused, or the worker could
+// put a socket of its choosing where its proxy socket was.
+func TestDarwinProxySocketInsideAWritablePathBySymlinkIsRefused(t *testing.T) {
+	if !Available() {
+		t.Skip("sandbox-exec unavailable")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exe, err = filepath.EvalSymlinks(exe); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.MkdirTemp("/tmp", "ntc-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	if !strings.HasPrefix(dir, "/tmp/") {
+		t.Fatalf("temporary directory %q is not under /tmp", dir)
+	}
+	real := "/private" + dir
+	cases := []struct {
+		name          string
+		write, socket string
+		refused       bool
+	}{
+		{"writable path written resolved", real, dir + "/proxy.sock", true},
+		{"socket written resolved", dir, real + "/proxy.sock", true},
+		{"socket in a directory under the writable path", real, dir + "/sub/proxy.sock", true},
+		{"socket beside the writable path", real + "/w", dir + "/proxy.sock", false},
+	}
+	if cs, err := syscall.Pathconf(real, darwinCaseSensitive); err == nil && cs == 0 {
+		cases = append(cases,
+			struct {
+				name          string
+				write, socket string
+				refused       bool
+			}{"writable path differs in case", strings.ToUpper(real), dir + "/proxy.sock", true},
+			struct {
+				name          string
+				write, socket string
+				refused       bool
+			}{"nonexistent writable subdir differs in case", real + "/Sub", dir + "/sub/proxy.sock", true},
+		)
+	}
+	for _, c := range cases {
+		pol := DefaultPolicy(exe)
+		pol.WritePaths = []string{c.write}
+		pol.ProxySocket = c.socket
+		if err := pol.Validate(); err != nil {
+			t.Fatalf("%s: the policy as written must pass Validate, or this tests nothing: %v", c.name, err)
+		}
+		_, _, err := Command(HelperConfig{Policy: pol, WorkerPath: exe, WorkerArgs: []string{sleepMarker}})
+		if refused := err != nil; refused != c.refused {
+			t.Errorf("%s: Command = %v, want refused=%v", c.name, err, c.refused)
+		}
+		// The stage, which the Rust client goes through, must refuse too.
+		proc, err := confine.StartStage(exe, nil, confine.StageSpec{Version: SpecVersion, Policy: pol, WorkerPath: exe, WorkerArgs: []string{stderrMarker}})
+		if err != nil {
+			t.Fatalf("%s: StartStage: %v", c.name, err)
+		}
+		line, _ := bufio.NewReader(proc.Conn).ReadString('\n')
+		if started := line == "ready\n"; started == c.refused {
+			t.Errorf("%s: through the stage the worker started=%v, want refused=%v; stderr %q", c.name, started, c.refused, proc.Stderr())
+		}
+		_ = proc.Close()
 	}
 }

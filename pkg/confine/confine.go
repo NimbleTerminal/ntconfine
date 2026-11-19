@@ -95,6 +95,10 @@ type Policy struct {
 	// macOS; see Support.ProxySocket. Where a sandbox exists but cannot
 	// enforce this the worker does not start, whatever AllowUnsandboxed
 	// says. On Linux the worker also cannot name a socket or listen.
+	//
+	// On macOS the socket must be outside every WritePaths entry once
+	// symbolic links are resolved; a policy where it is not is refused when
+	// the worker is started.
 	ProxySocket string `json:"proxy_socket,omitempty"`
 	// AllowTruncate lets the worker truncate the files it may write: open
 	// them with O_TRUNC, which is how nearly every program writes a file,
