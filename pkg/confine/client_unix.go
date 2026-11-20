@@ -74,11 +74,25 @@ func (p *Process) Close() error {
 //   - extraFiles (if any) are inherited at fd 4..3+len(extraFiles)
 //   - the encoded StageSpec is passed over an anonymous pipe at fd:<4+len(extraFiles)>
 func StartStage(stagePath string, stageArgs []string, spec StageSpec, extraFiles ...*os.File) (*Process, error) {
+	return StartStageIn(stagePath, stageArgs, "", spec, extraFiles...)
+}
+
+// StartStageIn is like StartStage and starts the worker in the working
+// directory dir when non-empty. Empty leaves the host's own working directory;
+// a policy that sets GPU requires dir to be set to a directory the worker may read.
+func StartStageIn(stagePath string, stageArgs []string, dir string, spec StageSpec, extraFiles ...*os.File) (*Process, error) {
 	if err := ValidateCleanAbsPath(stagePath); err != nil {
 		return nil, err
 	}
 	if err := ValidateCleanAbsPath(spec.WorkerPath); err != nil {
 		return nil, err
+	}
+	if dir != "" {
+		if err := ValidateCleanAbsPath(dir); err != nil {
+			return nil, err
+		}
+	} else if spec.Policy.GPU {
+		return nil, errors.New("ntconfine: a policy that grants the GPU needs a working directory the worker may read (StartStageIn)")
 	}
 	if !slices.Contains(spec.Policy.ExecPaths, spec.WorkerPath) {
 		spec.Policy.ExecPaths = append(slices.Clone(spec.Policy.ExecPaths), spec.WorkerPath)
@@ -121,6 +135,7 @@ func StartStage(stagePath string, stageArgs []string, spec StageSpec, extraFiles
 	stderr := NewBoundedBuffer(MaxStderrBytes)
 	cmd.Stderr = stderr
 	cmd.Env = []string{}
+	cmd.Dir = dir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.WaitDelay = stageWaitDelay
 

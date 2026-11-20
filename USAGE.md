@@ -38,26 +38,32 @@ encoding of this JSON object to the spec pipe and closes the write end:
 {
   "version": 1,
   "policy": {
-    "readPaths": [
+    "read_paths": [
       "/usr/lib",
       "/lib",
       "/lib64",
       "/etc/ld.so.cache",
       "/path/to/allowed/input.dat"
     ],
-    "writePaths": [],
-    "execPaths": [
+    "write_paths": [],
+    "exec_paths": [
       "/usr/bin",
       "/bin",
       "/path/to/worker"
     ],
-    "allowUnsandboxed": false,
-    "maxAddressSpace": 4294967296,
-    "maxOpenFiles": 256,
-    "maxProcesses": 64
+    "allow_unsandboxed": false,
+    "max_address_space": 4294967296,
+    "max_open_files": 256,
+    "max_processes": 64,
+    "proxy_socket": "",
+    "allow_truncate": false,
+    "allow_signals": false,
+    "allow_metadata": false,
+    "gpu": false,
+    "camera": false
   },
-  "workerPath": "/path/to/worker",
-  "workerArgs": ["--worker", "input.dat"]
+  "worker_path": "/path/to/worker",
+  "worker_args": ["--worker", "input.dat"]
 }
 ```
 
@@ -201,6 +207,9 @@ func run(stageBin, workerBin, inputDir string) error {
 	return nil
 }
 ```
+
+Use `confine.StartStageIn(stageBin, nil, dir, spec)` when the worker needs a
+specific working directory (required when `Policy.GPU` is `true`).
 
 ---
 
@@ -480,7 +489,7 @@ def start_stage(stage_bin: str, worker_script: str, read_paths: list[str]):
     spec = {
         "version": 1,
         "policy": {
-            "readPaths": [
+            "read_paths": [
                 "/usr/lib", "/lib", "/lib64",
                 "/System/Library", "/Library/Frameworks",
                 "/opt/homebrew", "/usr/local",
@@ -489,14 +498,14 @@ def start_stage(stage_bin: str, worker_script: str, read_paths: list[str]):
                 worker_script,
                 *read_paths,
             ],
-            "execPaths": [
+            "exec_paths": [
                 "/usr/bin", "/bin",
                 os.path.dirname(python_bin),
                 python_bin,
             ],
         },
-        "workerPath": python_bin,
-        "workerArgs": ["-I", "-B", worker_script],  # -I isolated mode, -B no .pyc writes
+        "worker_path": python_bin,
+        "worker_args": ["-I", "-B", worker_script],  # -I isolated mode, -B no .pyc writes
     }
     spec_b64 = base64.urlsafe_b64encode(json.dumps(spec).encode()).rstrip(b"=")
 

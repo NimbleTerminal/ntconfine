@@ -173,9 +173,10 @@ type Policy struct {
 	// for one that only parses files.
 	//
 	// A worker using the GPU must start in a directory it may read; set
-	// HelperConfig.Dir. (macOS needs this; it is required everywhere so
-	// that a policy behaves the same on both.) Enforcement is available where
-	// Support.GPU says so; elsewhere the worker does not start.
+	// HelperConfig.Dir or launch via StartStageIn. (macOS needs this; it is
+	// required everywhere so that a policy behaves the same on both.)
+	// Enforcement is available where Support.GPU says so; elsewhere the
+	// worker does not start.
 	GPU bool `json:"gpu,omitempty"`
 	// Camera grants access to macOS camera services, subject to the user's
 	// system camera permission. A compromised worker may use any camera

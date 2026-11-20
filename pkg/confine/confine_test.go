@@ -6,6 +6,7 @@ package confine
 import (
 	"encoding/json"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -206,5 +207,21 @@ func TestPolicyValidateProxySocket(t *testing.T) {
 	raw, _ = json.Marshal(base)
 	if strings.Contains(string(raw), "proxy_socket") {
 		t.Errorf("a policy without a proxy socket mentions one: %s", raw)
+	}
+}
+
+func TestStartStageInValidatesWorkingDirectory(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("unix StartStageIn validation test")
+	}
+	spec := StageSpec{
+		Policy:     Policy{ExecPaths: []string{"/usr/bin/true"}, GPU: true},
+		WorkerPath: "/usr/bin/true",
+	}
+	if _, err := StartStage("/usr/bin/true", nil, spec); err == nil || !strings.Contains(err.Error(), "StartStageIn") {
+		t.Errorf("GPU policy without working directory: err = %v", err)
+	}
+	if _, err := StartStageIn("/usr/bin/true", nil, "relative/dir", spec); err == nil {
+		t.Error("StartStageIn accepted a relative working directory")
 	}
 }

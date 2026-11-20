@@ -294,17 +294,29 @@ impl StageSpec {
     /// [`MAX_PROXY_SOCKET_PATH_BYTES`] long, and outside every write path.
     pub fn validate(&self) -> io::Result<()> {
         validate_clean_abs_path(&self.worker_path)?;
-        let mut total = 0usize;
-        for list in [
+        let add_worker = !self.policy.exec_paths.iter().any(|p| p == &self.worker_path);
+        let mut total = if add_worker {
+            self.worker_path.len()
+        } else {
+            0
+        };
+        if total > MAX_POLICY_PATH_BYTES {
+            return Err(invalid_input(format!(
+                "ntconfine: policy paths exceed {MAX_POLICY_PATH_BYTES} bytes in total"
+            )));
+        }
+        for (idx, list) in [
             &self.policy.read_paths,
             &self.policy.write_paths,
             &self.policy.exec_paths,
-        ] {
-            if list.len() > MAX_POLICY_PATHS {
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let count = list.len() + usize::from(idx == 2 && add_worker);
+            if count > MAX_POLICY_PATHS {
                 return Err(invalid_input(format!(
-                    "ntconfine: policy path list has {} entries (max {})",
-                    list.len(),
-                    MAX_POLICY_PATHS
+                    "ntconfine: policy path list has {count} entries (max {MAX_POLICY_PATHS})"
                 )));
             }
             for path in list {
@@ -366,7 +378,19 @@ impl StageSpec {
         json.push_str(",\"write_paths\":");
         push_json_str_slice(&mut json, &self.policy.write_paths);
         json.push_str(",\"exec_paths\":");
-        push_json_str_slice(&mut json, &self.policy.exec_paths);
+        if self
+            .policy
+            .exec_paths
+            .iter()
+            .any(|p| p == &self.worker_path)
+        {
+            push_json_str_slice(&mut json, &self.policy.exec_paths);
+        } else {
+            let mut execs = Vec::with_capacity(self.policy.exec_paths.len() + 1);
+            execs.extend(self.policy.exec_paths.iter().cloned());
+            execs.push(self.worker_path.clone());
+            push_json_str_slice(&mut json, &execs);
+        }
         json.push_str(",\"allow_unsandboxed\":");
         json.push_str(if self.policy.allow_unsandboxed {
             "true"
@@ -632,7 +656,6 @@ pub fn start_stage_in(
     // up to the caller as EOF on `conn` plus the stage's stderr.
     thread::spawn(move || {
         let _ = spec_w.write_all(encoded.as_bytes());
-        let _ = spec_w.write_all(b"\n");
     });
 
     let stderr_buf = Arc::new(Mutex::new(Vec::new()));
@@ -904,5 +927,38 @@ mod tests {
             .err()
             .expect("relative directory");
         assert!(err.to_string().contains("absolute"), "{err}");
+    }
+
+    #[test]
+    fn encode_includes_worker_in_exec_paths_once() {
+        let pol = Policy::default_policy();
+        let json = decode(&StageSpec::new("/opt/app/worker", vec![], pol));
+        assert!(
+            json.contains(r#""/opt/app/worker""#),
+            "worker missing from encoded spec: {json}"
+        );
+        assert_eq!(
+            json.matches(r#""/opt/app/worker""#).count(),
+            2, // worker_path + exec_paths
+            "expected worker once in worker_path and once in exec_paths: {json}"
+        );
+
+        let mut explicit = Policy::default_policy();
+        explicit.exec_paths.push("/opt/app/worker".to_string());
+        let json_explicit = decode(&StageSpec::new("/opt/app/worker", vec![], explicit));
+        assert_eq!(
+            json_explicit.matches(r#""/opt/app/worker""#).count(),
+            2,
+            "worker duplicated in exec_paths: {json_explicit}"
+        );
+
+        let mut full = Policy::default();
+        full.exec_paths = (0..MAX_POLICY_PATHS).map(|i| format!("/e/{i}")).collect();
+        assert!(
+            StageSpec::new("/opt/app/worker", vec![], full)
+                .validate()
+                .is_err(),
+            "adding worker_path beyond MAX_POLICY_PATHS must fail validate"
+        );
     }
 }

@@ -6,6 +6,7 @@
 package ntconfine
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -72,6 +73,13 @@ func commandWindows(cfg HelperConfig) (*exec.Cmd, Support, *confine.BoundedBuffe
 	workerPath, err := VerifyBinary(cfg.WorkerPath)
 	if err != nil {
 		return nil, Support{}, nil, err
+	}
+	if cfg.Dir != "" {
+		if err := confine.ValidateCleanAbsPath(cfg.Dir); err != nil {
+			return nil, Support{}, nil, err
+		}
+	} else if cfg.Policy.GPU {
+		return nil, Support{}, nil, errors.New("ntconfine: a policy that grants the GPU needs HelperConfig.Dir set to a directory the worker may read")
 	}
 	if !cfg.Policy.AllowUnsandboxed {
 		return nil, Support{}, nil, ErrUnavailable

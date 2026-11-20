@@ -342,8 +342,9 @@ The exact rules are in the generated regions of sections 2, 3 and 4, rendered fr
   failure is closed, and the worker has to be restarted.
 - `Policy.Validate` compares the socket with `WritePaths` as written, without resolving
   symbolic links. On macOS the rule names a path, so starting a worker compares the two
-  again as the profile resolves them (`/tmp` is `/private/tmp`) and refuses a policy whose
-  socket lies in a writable path
+  again as the profile resolves them (`/tmp` is `/private/tmp`, and case-insensitive APFS
+  volumes are compared case-insensitively) and refuses a policy whose socket lies in a
+  writable path
   (`TestDarwinProxySocketInsideAWritablePathBySymlinkIsRefused`). The reason, tried
   against the real sandbox on macOS 27.2 (2026-11-18): a worker that can write the
   socket's directory can rename another Unix socket onto the name, and its connection then
@@ -585,7 +586,9 @@ generated region of section 3.
 own mount, which is not read-only, so through it a worker could change the metadata of the
 file it names, and from a directory descriptor that of any file the user owns. The stage
 therefore examines every descriptor the worker inherits and does not start the worker if
-one is a named file, a directory or a device on a mount that is not read-only. It opens
+one is a directory (even on a read-only mount, because relative lookup from it walks the
+host's mount table and can cross onto a writable mount) or a named file or device on a
+mount that is not read-only. It opens
 `/dev/null` again inside the namespace. A pipe, a socket and a file with no name (a memfd)
 pass. Hand such a worker a path to open, not a descriptor. **The stage cannot see a
 descriptor sent to the worker later over a socket**; see *What it exposes* below.

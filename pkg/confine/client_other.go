@@ -29,3 +29,8 @@ func (*Process) Close() error { return nil }
 func StartStage(string, []string, StageSpec, ...*os.File) (*Process, error) {
 	return nil, ErrUnavailable
 }
+
+// StartStageIn is not supported on non-Unix platforms.
+func StartStageIn(string, []string, string, StageSpec, ...*os.File) (*Process, error) {
+	return nil, ErrUnavailable
+}
