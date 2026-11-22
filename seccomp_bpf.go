@@ -31,6 +31,16 @@ const (
 
 	// CLONE_NEWNS|CLONE_NEWCGROUP|CLONE_NEWUTS|CLONE_NEWIPC|CLONE_NEWUSER|CLONE_NEWPID|CLONE_NEWNET|CLONE_NEWTIME
 	cloneNewMask = 0x7e020080
+	// CLONE_PARENT makes the new process a child of the caller's parent,
+	// which for a worker is the host: the host never reaps it.
+	cloneParent = 0x8000
+
+	// fcntl(2) commands that set the process a descriptor's signals go to.
+	fSetown   = 8  // F_SETOWN
+	fSetownEx = 15 // F_SETOWN_EX
+	// ioctl(2) request codes that do the same on a socket.
+	ioctlFioSetown = 0x8901 // FIOSETOWN
+	ioctlSiocSpgrp = 0x8902 // SIOCSPGRP
 
 	// O_TRUNC (01000 octal = 0x200 on both x86_64 and arm64 Linux).
 	oTruncMask = 0x200
@@ -99,16 +109,40 @@ func argBitsFilter(nr, arg, mask, errno uint32) []sockFilter {
 	}
 }
 
+// argValueFilter is a block that answers the call nr with match if the
+// argument at offset arg equals one of values, and with other otherwise.
+// values must not be empty.
+func argValueFilter(nr, arg uint32, values []uint32, match, other uint32) []sockFilter {
+	n := len(values)
+	prog := []sockFilter{
+		{Code: bpfJMP | bpfJEQ | bpfK, JT: 0, JF: uint8(n + 3), K: nr}, // not this call: skip the block
+		{Code: bpfLD | bpfW | bpfABS, K: arg},
+	}
+	for i, v := range values {
+		var jf uint8 // on to the next value; after the last one, to other
+		if i == n-1 {
+			jf = 1
+		}
+		prog = append(prog, sockFilter{Code: bpfJMP | bpfJEQ | bpfK, JT: uint8(n - 1 - i), JF: jf, K: v})
+	}
+	return append(prog,
+		sockFilter{Code: bpfRET | bpfK, K: match},
+		sockFilter{Code: bpfRET | bpfK, K: other},
+	)
+}
+
 // withSocketFlags returns a socket type alone and with each combination of
 // the two creation flags.
 func withSocketFlags(typ uint32) []uint32 {
 	return []uint32{typ, typ | sockNonblock, typ | sockCloexec, typ | sockNonblock | sockCloexec}
 }
 
-// compileSeccompProgram builds the stage filter. socketBlocks are the
-// unixSocketFilter blocks that decide socket(2) and socketpair(2) by their
-// arguments; a call decided there must not also be in calls.
-func compileSeccompProgram(calls []uintptr, cloneNR, clone3NR, openNR, openatNR, ioctlNR, tgkillNR, tkillNR uint32, socketBlocks []sockFilter, arch, selfPID, epermErrno, enosysErrno uint32) []sockFilter {
+// compileSeccompProgram builds the stage filter. argBlocks are blocks that
+// decide a call by its arguments (unixSocketFilter, argValueFilter,
+// argBitsFilter); a call decided there must not also be in calls. ioctlCodes
+// are the ioctl(2) request codes refused. A syscall numbered above newestNR,
+// one this filter was not written against, returns ENOSYS.
+func compileSeccompProgram(calls []uintptr, cloneNR, clone3NR, openNR, openatNR, ioctlNR, tgkillNR, tkillNR uint32, ioctlCodes []uint32, argBlocks []sockFilter, arch, selfPID, newestNR, epermErrno, enosysErrno uint32) []sockFilter {
 	eperm := seccompRetErrno | (epermErrno & 0xffff)
 	enosys := seccompRetErrno | (enosysErrno & 0xffff)
 	prog := []sockFilter{
@@ -118,6 +152,11 @@ func compileSeccompProgram(calls []uintptr, cloneNR, clone3NR, openNR, openatNR,
 		{Code: bpfLD | bpfW | bpfABS, K: seccompOffNr},   // seccomp_data.nr
 		{Code: bpfJMP | bpfJGE | bpfK, JF: 1, K: x32Bit}, // x32 numbers would bypass checks below
 		{Code: bpfRET | bpfK, K: seccompRetKill},
+		// The filter allows what it does not list, so a call a newer kernel
+		// adds would be allowed unseen. It is refused instead, as a kernel
+		// without it would refuse it, until it has been looked at.
+		{Code: bpfJMP | bpfJGE | bpfK, JF: 1, K: newestNR + 1},
+		{Code: bpfRET | bpfK, K: enosys},
 	}
 	// Return ENOSYS for clone3(2) so glibc >= 2.34 pthread_create falls back to
 	// legacy clone(2), where CLONE_NEW* namespace flags are inspected below.
@@ -131,7 +170,7 @@ func compileSeccompProgram(calls []uintptr, cloneNR, clone3NR, openNR, openatNR,
 			sockFilter{Code: bpfRET | bpfK, K: eperm},
 		)
 	}
-	prog = append(prog, socketBlocks...)
+	prog = append(prog, argBlocks...)
 	// Block open(2) and openat(2) with O_TRUNC. Landlock ABI >= 3 (the minimum
 	// accepted) already enforces LANDLOCK_ACCESS_FS_TRUNCATE; this is kept as a
 	// second layer so open(path, O_RDONLY|O_TRUNC) never truncates a readable file.
@@ -156,24 +195,16 @@ func compileSeccompProgram(calls []uintptr, cloneNR, clone3NR, openNR, openatNR,
 			sockFilter{Code: bpfRET | bpfK, K: seccompRetAllow},
 		)
 	}
-	// Block ioctl(2) commands that mutate inode flags (FS_IOC_SETFLAGS,
-	// FS_IOC32_SETFLAGS, FS_IOC_FSSETXATTR) or inject terminal input (TIOCSTI)
-	// on an O_RDONLY descriptor, while permitting normal fd ioctls (FIONBIO).
-	prog = append(prog,
-		sockFilter{Code: bpfJMP | bpfJEQ | bpfK, JT: 0, JF: 7, K: ioctlNR},
-		sockFilter{Code: bpfLD | bpfW | bpfABS, K: seccompOffArg1Lo},
-		sockFilter{Code: bpfJMP | bpfJEQ | bpfK, JT: 3, JF: 0, K: ioctlFsSetFlags64},
-		sockFilter{Code: bpfJMP | bpfJEQ | bpfK, JT: 2, JF: 0, K: ioctlFsSetFlags32},
-		sockFilter{Code: bpfJMP | bpfJEQ | bpfK, JT: 1, JF: 0, K: ioctlFsSetXattr},
-		sockFilter{Code: bpfJMP | bpfJEQ | bpfK, JT: 0, JF: 1, K: ioctlTiocsti},
-		sockFilter{Code: bpfRET | bpfK, K: eperm},
-		sockFilter{Code: bpfRET | bpfK, K: seccompRetAllow},
-	)
-	// Block clone(2) with any CLONE_NEW* namespace creation flags in arg0.
+	// Block the ioctl(2) request codes in ioctlCodes (those that mutate inode
+	// flags or inject terminal input on an O_RDONLY descriptor, which Landlock
+	// does not mediate), while permitting normal fd ioctls (FIONBIO).
+	prog = append(prog, argValueFilter(ioctlNR, seccompOffArg1Lo, ioctlCodes, eperm, seccompRetAllow)...)
+	// Block clone(2) with any CLONE_NEW* namespace creation flag, or with
+	// CLONE_PARENT, in arg0.
 	prog = append(prog,
 		sockFilter{Code: bpfJMP | bpfJEQ | bpfK, JT: 0, JF: 4, K: cloneNR},
 		sockFilter{Code: bpfLD | bpfW | bpfABS, K: seccompOffArg0Lo},
-		sockFilter{Code: bpfJMP | bpfJSET | bpfK, JT: 0, JF: 1, K: cloneNewMask},
+		sockFilter{Code: bpfJMP | bpfJSET | bpfK, JT: 0, JF: 1, K: cloneNewMask | cloneParent},
 		sockFilter{Code: bpfRET | bpfK, K: eperm},
 		sockFilter{Code: bpfRET | bpfK, K: seccompRetAllow},
 	)

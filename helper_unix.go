@@ -13,6 +13,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -20,6 +22,18 @@ import (
 )
 
 const helperWaitDelay = 2 * time.Second
+
+// specDescriptor returns N for the stage argument "fd:N". The spec pipe is
+// the last descriptor of the launch contract, so anything above it is
+// nothing the host meant the worker to have.
+func specDescriptor(arg string) (int, bool) {
+	v, ok := strings.CutPrefix(arg, "fd:")
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.Atoi(v)
+	return n, err == nil && n >= 3
+}
 
 func verifyBinaryPlatform(resolved string, st os.FileInfo) error {
 	mode := st.Mode()
@@ -217,6 +231,8 @@ func killHelperProcess(p *os.Process) {
 }
 
 // KillHelper terminates a worker process (and its process group) by PID.
+// Call it only while the worker has not been reaped: once it has, the PID
+// and the group may belong to an unrelated process. Prefer Helper.Close.
 func KillHelper(pid int) {
 	if pid > 0 {
 		_ = syscall.Kill(-pid, syscall.SIGKILL)

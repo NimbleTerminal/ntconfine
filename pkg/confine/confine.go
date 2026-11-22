@@ -279,14 +279,27 @@ func EncodeStageSpec(spec StageSpec) (string, error) {
 
 // DecodeStageSpec decodes a raw URL-safe base64 StageSpec token and validates
 // its version (0 or SpecVersion).
+//
+// A field this package does not know is an error, not ignored. A host newer
+// than its stage may be asking for a restriction the stage does not have;
+// running the worker without it while the host believes it in force would
+// fail open.
 func DecodeStageSpec(s string) (StageSpec, error) {
 	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(s))
 	if err != nil {
 		return StageSpec{}, fmt.Errorf("ntconfine: invalid stage spec encoding: %w", err)
 	}
 	var spec StageSpec
-	if err := json.Unmarshal(raw, &spec); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&spec); err != nil {
+		if strings.HasPrefix(err.Error(), "json: unknown field ") {
+			return StageSpec{}, fmt.Errorf("ntconfine: the stage spec has a field this stage does not know; the stage is older than its host and refuses rather than ignore it: %w", err)
+		}
 		return StageSpec{}, fmt.Errorf("ntconfine: invalid stage spec JSON: %w", err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return StageSpec{}, errors.New("ntconfine: invalid stage spec JSON: data after the spec")
 	}
 	if spec.Version != 0 && spec.Version != SpecVersion {
 		return StageSpec{}, fmt.Errorf("ntconfine: unsupported stage spec version %d (want %d)", spec.Version, SpecVersion)

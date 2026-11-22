@@ -37,6 +37,15 @@ var deniedGroups = []deniedGroup{
 		"open_tree", "move_mount", "fsopen", "fsconfig", "fsmount", "fspick",
 		"mount_setattr", "open_tree_attr",
 	}},
+	// System V IPC objects are found by number and allowed by user and mode
+	// alone; Landlock does not mediate them. A worker could otherwise read,
+	// change or remove the shared memory, semaphores and message queues of
+	// every process of its user.
+	{"System V IPC, shared by every process of the same user", []string{
+		"shmget", "shmat", "shmctl", "shmdt",
+		"semget", "semop", "semtimedop", "semctl",
+		"msgget", "msgsnd", "msgrcv", "msgctl",
+	}},
 	{"Kernel attack surface and keyrings", []string{
 		"init_module", "finit_module", "bpf",
 		"io_uring_setup", "io_uring_enter", "io_uring_register", // route around socket filter and Landlock
@@ -61,24 +70,36 @@ var deniedGroups = []deniedGroup{
 // syscallAbsent names legacy syscalls that do not exist on an architecture, so
 // a name missing from syscallTable is a hard error rather than a silent gap.
 var syscallAbsent = map[string][]string{
-	"arm64": {"open", "chmod", "chown", "lchown", "utime", "utimes", "futimesat"},
+	"arm64": {"open", "creat", "chmod", "chown", "lchown", "utime", "utimes", "futimesat"},
 }
+
+// newestReviewedSyscall is the highest syscall number, on both
+// architectures, that this filter was written against: rseq_slice_yield
+// (Linux 7.1). The filter allows what it does not list, so a call a newer
+// kernel adds would be allowed without anyone having looked at it; every
+// number above this returns ENOSYS instead, as on a kernel without it. Raise
+// it only after reading what the new calls do and listing any that must be
+// refused.
+const newestReviewedSyscall = 471
 
 // syscallTable maps syscall names to numbers per GOARCH, from
 // arch/x86/entry/syscalls/syscall_64.tbl and asm-generic/unistd.h.
 var syscallTable = map[string]map[string]uintptr{
 	"amd64": {
-		"open": 2, "ioctl": 16, "socket": 41, "connect": 42, "bind": 49,
+		"open": 2, "ioctl": 16, "shmget": 29, "shmat": 30, "shmctl": 31,
+		"socket": 41, "connect": 42, "bind": 49,
 		"listen": 50, "socketpair": 53, "clone": 56, "kill": 62,
-		"truncate": 76, "chmod": 90, "fchmod": 91, "chown": 92, "fchown": 93,
+		"semget": 64, "semop": 65, "semctl": 66, "shmdt": 67, "msgget": 68,
+		"msgsnd": 69, "msgrcv": 70, "msgctl": 71, "fcntl": 72, "truncate": 76,
+		"creat": 85, "chmod": 90, "fchmod": 91, "chown": 92, "fchown": 93,
 		"lchown": 94, "ptrace": 101, "rt_sigqueueinfo": 129, "utime": 132,
 		"pivot_root": 155, "chroot": 161, "mount": 165, "umount2": 166,
 		"init_module": 175, "setxattr": 188, "lsetxattr": 189, "fsetxattr": 190,
 		"removexattr": 197, "lremovexattr": 198, "fremovexattr": 199,
-		"tkill": 200, "tgkill": 234, "utimes": 235, "kexec_load": 246,
+		"tkill": 200, "semtimedop": 220, "tgkill": 234, "utimes": 235, "kexec_load": 246,
 		"add_key": 248, "request_key": 249, "keyctl": 250, "openat": 257,
 		"fchownat": 260, "futimesat": 261, "fchmodat": 268, "unshare": 272,
-		"utimensat": 280, "rt_tgsigqueueinfo": 297, "perf_event_open": 298,
+		"utimensat": 280, "rt_tgsigqueueinfo": 297, "perf_event_open": 298, "prlimit64": 302,
 		"setns": 308, "process_vm_readv": 310, "process_vm_writev": 311,
 		"kcmp": 312, "finit_module": 313, "seccomp": 317,
 		"kexec_file_load": 320, "bpf": 321, "userfaultfd": 323,
@@ -92,15 +113,18 @@ var syscallTable = map[string]map[string]uintptr{
 	},
 	"arm64": {
 		"setxattr": 5, "lsetxattr": 6, "fsetxattr": 7, "removexattr": 14,
-		"lremovexattr": 15, "fremovexattr": 16, "ioctl": 29, "umount2": 39,
+		"lremovexattr": 15, "fremovexattr": 16, "fcntl": 25, "ioctl": 29, "umount2": 39,
 		"mount": 40, "pivot_root": 41, "truncate": 45, "chroot": 51,
 		"fchmod": 52, "fchmodat": 53, "fchownat": 54, "fchown": 55,
 		"openat": 56, "utimensat": 88, "unshare": 97, "kexec_load": 104,
 		"init_module": 105, "ptrace": 117, "kill": 129, "tkill": 130,
 		"tgkill": 131, "rt_sigqueueinfo": 138, "socket": 198, "socketpair": 199, "bind": 200,
 		"listen": 201, "connect": 203, "add_key": 217,
+		"msgget": 186, "msgctl": 187, "msgrcv": 188, "msgsnd": 189,
+		"semget": 190, "semctl": 191, "semtimedop": 192, "semop": 193,
+		"shmget": 194, "shmctl": 195, "shmat": 196, "shmdt": 197,
 		"request_key": 218, "keyctl": 219, "clone": 220,
-		"rt_tgsigqueueinfo": 240, "perf_event_open": 241, "setns": 268,
+		"rt_tgsigqueueinfo": 240, "perf_event_open": 241, "prlimit64": 261, "setns": 268,
 		"process_vm_readv": 270, "process_vm_writev": 271, "kcmp": 272,
 		"finit_module": 273, "seccomp": 277, "bpf": 280, "userfaultfd": 282,
 		"kexec_file_load":   294,
@@ -218,7 +242,25 @@ type filterOptions struct {
 	// which keeps them inside the worker's own sandbox. The caller must
 	// have that scope in force.
 	signals bool
+	// signalScope says that Landlock's signal scope is in force (ABI 6 and
+	// later), which also keeps a signal sent through a descriptor's owner
+	// (F_SETOWN, O_ASYNC) inside the sandbox. Without it the filter refuses
+	// setting an owner: the kernel would otherwise deliver any signal,
+	// SIGKILL included, to any process of the same user.
+	signalScope bool
 }
+
+// ownerCommands and ownerIoctls set the process that a descriptor's signals
+// are sent to. They are refused where Landlock cannot scope those signals.
+var (
+	ownerCommands = []uint32{fSetown, fSetownEx}
+	ownerIoctls   = []uint32{ioctlFioSetown, ioctlSiocSpgrp}
+)
+
+// deniedIoctls are the ioctl(2) request codes refused under every policy:
+// they change inode flags on a descriptor opened only for reading, which
+// Landlock does not mediate, or inject input into a terminal.
+var deniedIoctls = []uint32{ioctlFsSetFlags64, ioctlFsSetFlags32, ioctlFsSetXattr, ioctlTiocsti}
 
 // gpuSocketDenied are refused, with EPERM, under a policy that allows the
 // GPU's sequenced-packet socket and names no proxy socket. The NVIDIA library
@@ -306,7 +348,25 @@ func buildSeccompProgram(goarch string, arch, selfPID uint32, opt filterOptions)
 	if err != nil {
 		return nil, err
 	}
-	socketBlocks := unixSocketFilter(uint32(nr), eperm, socketpairTypes())
+	argBlocks := unixSocketFilter(uint32(nr), eperm, socketpairTypes())
+	// A process may change its own resource limits (pid 0, which is how the
+	// C library and Go ask) and nobody else's. Landlock does not mediate
+	// prlimit64, and the kernel allows it on any process of the same user:
+	// lowering another process's CPU limit kills it.
+	nr, err = need("prlimit64")
+	if err != nil {
+		return nil, err
+	}
+	argBlocks = append(argBlocks, argValueFilter(uint32(nr), seccompOffArg0Lo, []uint32{0, selfPID}, seccompRetAllow, eperm)...)
+	ioctls := slices.Clone(deniedIoctls)
+	if !opt.signalScope {
+		nr, err = need("fcntl")
+		if err != nil {
+			return nil, err
+		}
+		argBlocks = append(argBlocks, argValueFilter(uint32(nr), seccompOffArg1Lo, ownerCommands, eperm, seccompRetAllow)...)
+		ioctls = append(ioctls, ownerIoctls...)
+	}
 	var unixTypes []uint32
 	if opt.unixStream {
 		unixTypes = append(unixTypes, withSocketFlags(sockStream)...)
@@ -320,7 +380,7 @@ func buildSeccompProgram(goarch string, arch, selfPID uint32, opt filterOptions)
 			return nil, err
 		}
 		denied = slices.DeleteFunc(denied, func(d uintptr) bool { return d == nr })
-		socketBlocks = append(socketBlocks, unixSocketFilter(uint32(nr), eperm, unixTypes)...)
+		argBlocks = append(argBlocks, unixSocketFilter(uint32(nr), eperm, unixTypes)...)
 	}
 	var more []string
 	if !opt.unixSeqpacket {
@@ -361,7 +421,7 @@ func buildSeccompProgram(goarch string, arch, selfPID uint32, opt filterOptions)
 			if nr, ok, err := syscallNR(goarch, c.name); err != nil {
 				return nil, err
 			} else if ok {
-				socketBlocks = append(socketBlocks, argBitsFilter(uint32(nr), c.arg, modeSetIDBits, eperm)...)
+				argBlocks = append(argBlocks, argBitsFilter(uint32(nr), c.arg, modeSetIDBits, eperm)...)
 			}
 		}
 	}
@@ -382,7 +442,13 @@ func buildSeccompProgram(goarch string, arch, selfPID uint32, opt filterOptions)
 			denied = slices.DeleteFunc(denied, func(d uintptr) bool { return d == nr })
 		}
 		f.open, f.openat = noSyscall, noSyscall
+	} else if nr, ok, err := syscallNR(goarch, "creat"); err != nil {
+		return nil, err
+	} else if ok {
+		// creat(2) is open with O_TRUNC always set, so it is refused
+		// wherever such an open is.
+		denied = append(denied, nr)
 	}
 	return compileSeccompProgram(denied, f.clone, f.clone3, f.open, f.openat, f.ioctl, f.tgkill, f.tkill,
-		socketBlocks, arch, selfPID, linuxEPERM, linuxENOSYS), nil
+		ioctls, argBlocks, arch, selfPID, newestReviewedSyscall, linuxEPERM, linuxENOSYS), nil
 }

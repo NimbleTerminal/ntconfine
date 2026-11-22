@@ -29,6 +29,11 @@ the parent and child agree on four descriptor conventions:
 | `fd 4 .. 3+k` | Optional `ExtraFiles` passed by the host |
 | `fd 4+k` (`fd:<N>`) | Read end of an anonymous `pipe(2)` carrying the base64url-encoded JSON `StageSpec` |
 
+The spec descriptor is the last one the worker can be given. The stage marks every
+descriptor above it close-on-exec, so one the host left open by mistake does not reach the
+worker. A spec with a field the stage does not know is refused, not ignored: a host must not
+be newer than the stage it launches.
+
 ### `StageSpec` JSON wire format
 
 The parent writes the raw URL-safe base64 (`base64url` without `=` padding)
@@ -252,6 +257,14 @@ helper, err := ntconfine.StartHelper(ntconfine.HelperConfig{
 
 Things to know before relying on them:
 
+- **A worker shares its user with the host.** On Linux it can still slow other processes of
+  that user (their priority and CPU placement), and a process it starts can outlive
+  `Helper.Close`, still confined, by leaving its process group. Do not give a worker's
+  writable directories or proxy socket to another task without checking none of its
+  processes is left. `SECURITY.md` section 1 lists what else is not closed.
+- **On macOS, keep credentials out of the host's environment and arguments.** A worker can
+  read the command line and environment of the process that started it (`SECURITY.md`
+  section 4). Load keys from a file or the keychain after the host starts.
 - **A worker cannot make connections, name a socket or listen**, apart from the proxy
   socket. Hand it any other connection as an inherited descriptor in
   `HelperConfig.ExtraFiles`. It also cannot create a datagram socket pair.

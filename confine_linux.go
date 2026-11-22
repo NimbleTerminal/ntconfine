@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -33,6 +34,9 @@ const (
 	prSetNoNewPrivs = 38
 	fSetPipeSz      = 1031 // F_SETPIPE_SZ
 	oPath           = 0x200000
+
+	sysCloseRange     = 436    // close_range(2), the same number on amd64 and arm64
+	closeRangeCloexec = 1 << 2 // CLOSE_RANGE_CLOEXEC
 
 	rlimitNproc = 6
 )
@@ -136,8 +140,10 @@ func DefaultLibPaths() []string {
 // DefaultExecPaths returns the default dynamic loader file paths on Linux.
 // On Linux, execve of a dynamically linked ELF binary requires execute access
 // on both the binary and its PT_INTERP dynamic loader. Only the literal loader
-// files (not library directories) are listed so arbitrary binaries under
-// /usr/lib cannot be executed.
+// files (not library directories) are listed, so a binary under /usr/lib
+// cannot be started with execve. ExecPaths is not a boundary against a
+// subverted worker, though: it can run any ELF file it may read by passing it
+// to the loader as an argument (SECURITY.md section 1).
 func DefaultExecPaths() []string {
 	return []string{
 		"/lib64/ld-linux-x86-64.so.2",
@@ -396,6 +402,13 @@ func RunStage(args []string) error {
 			return err
 		}
 		token = fromFD
+		// The inner stage of a namespace inherits only what the outer one
+		// kept, and the descriptors the outer one opens for it on purpose.
+		if specFD, ok := specDescriptor(argToken); ok && !inner {
+			if err := keepOnlyContractDescriptors(specFD); err != nil {
+				return err
+			}
+		}
 	}
 	spec, err := DecodeStageSpec(token)
 	if err != nil {
@@ -430,6 +443,30 @@ func RunStage(args []string) error {
 		adoptPinnedWorker()
 	}
 	return runStagePolicy(spec.Policy, spec.WorkerPath, spec.WorkerArgs, inner)
+}
+
+// keepOnlyContractDescriptors marks every descriptor above specFD
+// close-on-exec, so the worker inherits what the launch contract names
+// (standard input, output and error, its connection, the host's
+// ExtraFiles) and not a descriptor a host or one of its libraries left open
+// without close-on-exec, such as a connection to an agent or a service.
+// Marking rather than closing leaves this process's own descriptors alone;
+// the Go runtime opens all of its own close-on-exec already.
+func keepOnlyContractDescriptors(specFD int) error {
+	if _, _, errno := syscall.Syscall(sysCloseRange, uintptr(specFD+1), uintptr(^uint32(0)), closeRangeCloexec); errno == 0 {
+		return nil
+	}
+	// A container's own filter may refuse close_range. Do it one by one.
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return fmt.Errorf("ntconfine: list inherited descriptors: %w", err)
+	}
+	for _, e := range entries {
+		if fd, err := strconv.Atoi(e.Name()); err == nil && fd > specFD {
+			syscall.CloseOnExec(fd)
+		}
+	}
+	return nil
 }
 
 func setClampedRlimit(resource int, target uint64) error {
@@ -518,7 +555,7 @@ func runStagePolicy(pol Policy, workerPath string, workerArgs []string, inNamesp
 		if err := confineInheritedDescriptors(); err != nil {
 			return err
 		}
-		if err := dropCapabilities(); err != nil {
+		if err := dropCapabilities(true); err != nil {
 			return err
 		}
 	}
@@ -579,6 +616,14 @@ func runStagePolicy(pol Policy, workerPath string, workerArgs []string, inNamesp
 			}
 		}
 	}
+	// The worker gets no capability, whoever the host runs as: a host
+	// running as root would otherwise hand all of its own to the worker
+	// (setuid to any user, set the clock, reboot). After the rules above, so
+	// that a root host's rules still name what it could open, and before
+	// restrict sets no_new_privs, after which execve cannot give any back.
+	if err := dropCapabilities(false); err != nil {
+		return err
+	}
 	if err := r.restrict(); err != nil {
 		return err
 	}
@@ -597,6 +642,7 @@ func runStagePolicy(pol Policy, workerPath string, workerArgs []string, inNamesp
 		truncate:      pol.AllowTruncate || pol.GPU,
 		signals:       pol.AllowSignals,
 		metadata:      pol.AllowMetadata,
+		signalScope:   r.scoped&scopeSignal != 0,
 	}); err != nil {
 		fmt.Fprintln(os.Stderr, "ntconfine:", err)
 		os.Exit(1)

@@ -214,9 +214,15 @@ func TestTruncateFilterChangesOnlyTruncation(t *testing.T) {
 			t.Fatal(err)
 		}
 		changed := map[uint32]bool{}
-		for _, name := range []string{"truncate", "open", "openat"} {
+		for _, name := range []string{"truncate", "open", "openat", "creat"} {
 			if nr, ok, _ := syscallNR(goarch, name); ok {
 				changed[uint32(nr)] = true
+			}
+		}
+		// creat always truncates, so it is refused wherever O_TRUNC is.
+		if creat, ok, _ := syscallNR(goarch, "creat"); ok {
+			if got := evalSeccompBPF(t, closed, uint32(creat), audit, 0, 0o644, 0, 0); got != seccompRetErrno|linuxEPERM {
+				t.Errorf("%s: default creat = %#x, want EPERM", goarch, got)
 			}
 		}
 		for nr := uint32(0); nr < 600; nr++ {
@@ -539,6 +545,139 @@ func TestFilterRefusesTheNewerMetadataCalls(t *testing.T) {
 	}
 }
 
+// Every policy, for the cases below.
+var everyFilterOption = []filterOptions{
+	{}, {truncate: true}, {unixStream: true}, {unixSeqpacket: true, truncate: true},
+	{signals: true, signalScope: true}, {metadata: true}, {metadata: true, truncate: true}, {signalScope: true},
+	{unixStream: true, unixSeqpacket: true, truncate: true, signals: true, metadata: true, signalScope: true},
+}
+
+// A syscall newer than the table returns ENOSYS under every policy, as on a
+// kernel that lacks it: the filter allows what it does not list, so it must
+// not allow what it has never seen. Every number the table names, and the
+// newest reviewed one, are still decided as before.
+func TestFilterRefusesSyscallsNewerThanTheTable(t *testing.T) {
+	const enosys = uint32(seccompRetErrno | linuxENOSYS)
+	for goarch, audit := range seccompArches {
+		for _, opt := range everyFilterOption {
+			prog, err := buildSeccompProgram(goarch, audit, 4242, opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, nr := range []uint32{newestReviewedSyscall + 1, newestReviewedSyscall + 2, 512, 600, 1000, x32Bit - 1} {
+				if got := evalSeccompBPF(t, prog, nr, audit, 0, 0, 0, 0); got != enosys {
+					t.Errorf("%s %+v: syscall %d = %#x, want ENOSYS", goarch, opt, nr, got)
+				}
+			}
+			if got := evalSeccompBPF(t, prog, newestReviewedSyscall, audit, 0, 0, 0, 0); got != seccompRetAllow {
+				t.Errorf("%s %+v: syscall %d (the newest reviewed) = %#x, want allow", goarch, opt, newestReviewedSyscall, got)
+			}
+			// The x32 ABI is still killed, not answered.
+			if got := evalSeccompBPF(t, prog, x32Bit|newestReviewedSyscall, audit, 0, 0, 0, 0); got != seccompRetKill {
+				t.Errorf("%s %+v: x32 syscall = %#x, want kill", goarch, opt, got)
+			}
+		}
+	}
+}
+
+// A worker may read and change its own resource limits, by pid 0 (as the C
+// library and Go ask) or by its own pid, and nobody else's: the kernel lets
+// any process of the same user change another's, and a CPU limit of one
+// second kills it.
+func TestFilterKeepsResourceLimitsToTheWorker(t *testing.T) {
+	const allow, eperm = uint32(seccompRetAllow), uint32(seccompRetErrno | linuxEPERM)
+	for goarch, audit := range seccompArches {
+		for _, opt := range everyFilterOption {
+			prog, err := buildSeccompProgram(goarch, audit, 4242, opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			nr, _, _ := syscallNR(goarch, "prlimit64")
+			for pid, want := range map[uint32]uint32{0: allow, 4242: allow, 1: eperm, 4241: eperm, 9999: eperm, 0xffffffff: eperm} {
+				if got := evalSeccompBPF(t, prog, uint32(nr), audit, pid, 0, 0, 0); got != want {
+					t.Errorf("%s %+v: prlimit64(pid %d) = %#x, want %#x", goarch, opt, pid, got, want)
+				}
+			}
+		}
+	}
+}
+
+// clone with CLONE_PARENT is refused under every policy: the new process
+// would be a child of the host, which never reaps it. Threads and ordinary
+// processes are still made.
+func TestFilterRefusesCloneParent(t *testing.T) {
+	const allow, eperm = uint32(seccompRetAllow), uint32(seccompRetErrno | linuxEPERM)
+	const sigchld, pthreadFlags = 17, 0x3d0f00 // what glibc's pthread_create passes
+	for goarch, audit := range seccompArches {
+		for _, opt := range everyFilterOption {
+			prog, err := buildSeccompProgram(goarch, audit, 4242, opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			nr, _, _ := syscallNR(goarch, "clone")
+			for flags, want := range map[uint32]uint32{sigchld: allow, pthreadFlags: allow, cloneParent | sigchld: eperm, cloneParent | pthreadFlags: eperm} {
+				if got := evalSeccompBPF(t, prog, uint32(nr), audit, flags, 0, 0, 0); got != want {
+					t.Errorf("%s %+v: clone(%#x) = %#x, want %#x", goarch, opt, flags, got, want)
+				}
+			}
+		}
+	}
+}
+
+// Where Landlock has no signal scope, a worker could make a descriptor send
+// any signal to any process of its user (F_SETOWN, then O_ASYNC), so setting
+// a descriptor's owner is refused; with the scope the kernel keeps those
+// signals in the sandbox and the filter leaves the calls alone. Nothing else
+// about the filter changes.
+func TestFilterRefusesDescriptorOwnersWithoutSignalScope(t *testing.T) {
+	const allow, eperm = uint32(seccompRetAllow), uint32(seccompRetErrno | linuxEPERM)
+	const fGetown, fSetfl, fSetsig = 9, 4, 10
+	args := [][4]uint32{{0, 0, 0, 0}, {3, 0, fSetown, 0}, {3, 0, fSetownEx, 0}, {3, 0, ioctlFioSetown, 0}, {4242, 0, oTruncMask, oTruncMask}, {0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff}}
+	for goarch, audit := range seccompArches {
+		unscoped, err := buildSeccompProgram(goarch, audit, 4242, filterOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		scoped, err := buildSeccompProgram(goarch, audit, 4242, filterOptions{signalScope: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fcntl, _, _ := syscallNR(goarch, "fcntl")
+		ioctl, _, _ := syscallNR(goarch, "ioctl")
+		for _, c := range []struct {
+			nr, request    uint32
+			unscopedResult uint32
+		}{
+			{uint32(fcntl), fSetown, eperm}, {uint32(fcntl), fSetownEx, eperm},
+			{uint32(fcntl), fGetown, allow}, {uint32(fcntl), fSetfl, allow}, {uint32(fcntl), fSetsig, allow},
+			{uint32(ioctl), ioctlFioSetown, eperm}, {uint32(ioctl), ioctlSiocSpgrp, eperm},
+		} {
+			if got := evalSeccompBPF(t, unscoped, c.nr, audit, 3, 0, c.request, 0); got != c.unscopedResult {
+				t.Errorf("%s: syscall %d request %#x = %#x without a signal scope, want %#x", goarch, c.nr, c.request, got, c.unscopedResult)
+			}
+			if got := evalSeccompBPF(t, scoped, c.nr, audit, 3, 0, c.request, 0); got != allow {
+				t.Errorf("%s: syscall %d request %#x = %#x with a signal scope, want allow", goarch, c.nr, c.request, got)
+			}
+		}
+		// The ioctls refused under every policy stay refused either way.
+		for _, code := range deniedIoctls {
+			if got := evalSeccompBPF(t, scoped, uint32(ioctl), audit, 3, 0, code, 0); got != eperm {
+				t.Errorf("%s: ioctl %#x = %#x with a signal scope, want EPERM", goarch, code, got)
+			}
+		}
+		for nr := uint32(0); nr < 600; nr++ {
+			if nr == uint32(fcntl) || nr == uint32(ioctl) {
+				continue
+			}
+			for _, a := range args {
+				if want, got := evalSeccompBPF(t, unscoped, nr, audit, a[0], a[1], a[2], a[3]), evalSeccompBPF(t, scoped, nr, audit, a[0], a[1], a[2], a[3]); got != want {
+					t.Fatalf("%s: syscall %d args %v: %#x with a signal scope, %#x without", goarch, nr, a, got, want)
+				}
+			}
+		}
+	}
+}
+
 func TestDeniedGroupsAreWellFormed(t *testing.T) {
 	seen := map[string]bool{}
 	for _, g := range deniedGroups {
@@ -562,6 +701,9 @@ func TestDeniedGroupsAreWellFormed(t *testing.T) {
 				t.Errorf("%s: %s and %s share number %d", goarch, name, other, nr)
 			}
 			byNR[nr] = name
+			if nr > newestReviewedSyscall {
+				t.Errorf("%s: %s (%d) is above newestReviewedSyscall (%d), so the filter answers it ENOSYS before reaching its rule", goarch, name, nr, newestReviewedSyscall)
+			}
 			if slices.Contains(syscallAbsent[goarch], name) {
 				t.Errorf("%s: %s is both numbered and marked absent", goarch, name)
 			}

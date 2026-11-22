@@ -228,22 +228,34 @@ func renderSeccomp() string {
 		archList = append(archList, fmt.Sprintf("`%s` (`AUDIT_ARCH` `%#x`)", arch, audit[arch]))
 	}
 	fmt.Fprintf(&b, "- **Architectures:** %s. A syscall from any other architecture, or with a number at or above `%#x` (the x32 ABI), kills the process.\n", strings.Join(archList, ", "), uint32(x32Bit))
+	fmt.Fprintf(&b, "- **Syscalls newer than this filter:** every number above `%d`, the newest it was reviewed against, returns `ENOSYS`, as on a kernel that does not have the call. The filter allows what it does not list, so a call that a newer kernel adds is refused until it has been looked at.\n", newestReviewedSyscall)
 	b.WriteString("- **`clone3`** returns `ENOSYS`, so `glibc` falls back to `clone`, whose flags can be inspected.\n")
-	fmt.Fprintf(&b, "- **`clone`** returns `EPERM` if any namespace flag in `%#x` (`CLONE_NEW*`) is set; ordinary thread and process creation is allowed.\n", uint32(cloneNewMask))
-	fmt.Fprintf(&b, "- **`open`** and **`openat`** return `EPERM` if `O_TRUNC` (`%#x`) is set, unless the policy sets `Policy.AllowTruncate` or `Policy.GPU` (the NVIDIA library opens files of its own process that way). Then they and `truncate` are not filtered, and Landlock's truncate right decides per file.\n", uint32(oTruncMask))
-	var codes []string
-	for _, c := range []struct {
-		name string
-		code uint32
-	}{
-		{"FS_IOC_SETFLAGS", ioctlFsSetFlags64},
-		{"FS_IOC32_SETFLAGS", ioctlFsSetFlags32},
-		{"FS_IOC_FSSETXATTR", ioctlFsSetXattr},
-		{"TIOCSTI", ioctlTiocsti},
-	} {
-		codes = append(codes, fmt.Sprintf("`%s` (`%#x`)", c.name, c.code))
+	fmt.Fprintf(&b, "- **`clone`** returns `EPERM` if any namespace flag in `%#x` (`CLONE_NEW*`) or `CLONE_PARENT` (`%#x`) is set; ordinary thread and process creation is allowed. A process made with `CLONE_PARENT` would be a child of the host, which never reaps it.\n", uint32(cloneNewMask), uint32(cloneParent))
+	fmt.Fprintf(&b, "- **`open`** and **`openat`** return `EPERM` if `O_TRUNC` (`%#x`) is set, and **`creat`**, which always truncates, returns `EPERM`, unless the policy sets `Policy.AllowTruncate` or `Policy.GPU` (the NVIDIA library opens files of its own process that way). Then they and `truncate` are not filtered, and Landlock's truncate right decides per file.\n", uint32(oTruncMask))
+	ioctlName := map[uint32]string{
+		ioctlFsSetFlags64: "FS_IOC_SETFLAGS", ioctlFsSetFlags32: "FS_IOC32_SETFLAGS", ioctlFsSetXattr: "FS_IOC_FSSETXATTR", ioctlTiocsti: "TIOCSTI",
+		ioctlFioSetown: "FIOSETOWN", ioctlSiocSpgrp: "SIOCSPGRP",
 	}
-	fmt.Fprintf(&b, "- **`ioctl`** returns `EPERM` for these request codes: %s.\n", strings.Join(codes, ", "))
+	codes := func(list []uint32) string {
+		var out []string
+		for _, c := range list {
+			name, ok := ioctlName[c]
+			if !ok {
+				name = "unnamed"
+			}
+			out = append(out, fmt.Sprintf("`%s` (`%#x`)", name, c))
+		}
+		return strings.Join(out, ", ")
+	}
+	fmt.Fprintf(&b, "- **`ioctl`** returns `EPERM` for these request codes: %s.\n", codes(deniedIoctls))
+	fmt.Fprintf(&b, "- **`prlimit64`** returns `EPERM` unless its first argument is `0` or the worker's own PID. A process may read and change its own resource limits and nobody else's; the kernel would let it change those of any process of the same user, and a CPU limit of one second kills a process.\n")
+	fcntlName := map[uint32]string{fSetown: "F_SETOWN", fSetownEx: "F_SETOWN_EX"}
+	var commands []string
+	for _, c := range ownerCommands {
+		commands = append(commands, fmt.Sprintf("`%s` (`%d`)", fcntlName[c], c))
+	}
+	fmt.Fprintf(&b, "- **`fcntl`** with %s, and **`ioctl`** with %s, return `EPERM` where the kernel has no Landlock signal scope (below ABI %d, Linux %s). They choose the process that a descriptor's signals go to, and without the scope that could be any process of the same user, with any signal. From ABI %d the scope keeps those signals inside the sandbox and they are not filtered.\n",
+		strings.Join(commands, " or "), codes(ownerIoctls), scopeMinABI, scopeMinKernel, scopeMinABI)
 	fmt.Fprintf(&b, "- **`tgkill`** and **`tkill`** return `EPERM` unless their first argument is the worker's own PID, and **`%s`** is denied outright (below), unless the policy sets `Policy.AllowSignals`. Then none of the three is filtered and Landlock's signal scope decides: a signal reaches only a process in the worker's own sandbox. That needs Landlock ABI %d (Linux %s); on an older kernel a policy that sets it is refused.\n", strings.Join(signalsLeftToLandlock, "`**, **`"), scopeMinABI, scopeMinKernel)
 	fmt.Fprintf(&b, "- **`socket`** is denied outright (below) unless the policy sets `Policy.ProxySocket`. Then it is allowed only for domain `AF_UNIX` (`%d`) with type `SOCK_STREAM` (`%d`), alone or with `SOCK_NONBLOCK` (`%#x`) and `SOCK_CLOEXEC` (`%#x`); any other domain, type or flag returns `EPERM`.\n",
 		afUnix, sockStream, uint32(sockNonblock), uint32(sockCloexec))

@@ -470,15 +470,26 @@ func reopenDevNull(fd int) error {
 	return syscall.Dup3(inside, fd, keep)
 }
 
-// dropCapabilities gives up, on every thread and for good, the capability
-// the mount set-up needed and every other one, and checks that none is left.
-func dropCapabilities() error {
+// dropCapabilities gives up, on every thread and for good, every capability
+// (the ones the mount set-up needed, and any a host running as root passed
+// on), and checks that none is left.
+//
+// Emptying the bounding set needs CAP_SETPCAP; boundingSetRequired makes its
+// absence an error, as in the inner stage, which holds it. A process without
+// it has nothing there it could use: once its permitted and inheritable sets
+// are empty and no_new_privs is set, execve cannot raise them again, not even
+// for uid 0.
+func dropCapabilities(boundingSetRequired bool) error {
 	if _, _, errno := syscall.AllThreadsSyscall6(syscall.SYS_PRCTL, prCapAmbient, prCapAmbientClrAll, 0, 0, 0, 0); errno != 0 {
 		return fmt.Errorf("clear ambient capabilities: %w", errno)
 	}
+drop:
 	for c := uintptr(0); c < 64; c++ {
-		// EINVAL is a capability number this kernel does not have.
-		if _, _, errno := syscall.AllThreadsSyscall(syscall.SYS_PRCTL, prCapbsetDrop, c, 0); errno != 0 && errno != syscall.EINVAL {
+		switch _, _, errno := syscall.AllThreadsSyscall(syscall.SYS_PRCTL, prCapbsetDrop, c, 0); {
+		case errno == 0, errno == syscall.EINVAL: // EINVAL: a capability number this kernel does not have
+		case errno == syscall.EPERM && !boundingSetRequired:
+			break drop // no CAP_SETPCAP; see above
+		default:
 			return fmt.Errorf("drop capability %d from the bounding set: %w", c, errno)
 		}
 	}
@@ -508,7 +519,7 @@ func runStageProbe() error {
 	if err := makeMountsReadOnly(nil, false); err != nil {
 		return err
 	}
-	if err := dropCapabilities(); err != nil {
+	if err := dropCapabilities(true); err != nil {
 		return err
 	}
 	os.Exit(0)

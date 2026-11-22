@@ -169,7 +169,15 @@ func HelperPolicy(pol Policy) string {
 	// Policy.AllowSignals changes nothing here: this profile does not let a
 	// worker start another process, so itself is all there is to signal.
 	w("(allow signal (target self))")
+	// The C library and the Go runtime read sysctls at start-up, and Apple's
+	// own system.sb allows them all; a process cannot start without them.
+	// What is taken back: the tables of every process on the machine, and
+	// any information about a process other than the worker itself.
+	// (kern.procargs2 cannot be taken back this way; SECURITY.md section 4.)
 	w("(allow sysctl-read)")
+	w("(deny sysctl-read (sysctl-name-prefix \"kern.proc.\"))")
+	w("(deny process-info*)")
+	w("(allow process-info* (target self))")
 
 	readFilters := slices.Clone(execLiterals)
 	for _, rp := range pol.ReadPaths {
@@ -478,17 +486,40 @@ func RunStage(args []string) error {
 	default:
 		return fmt.Errorf("ntconfine: usage: %s <spec>", StageArg)
 	}
+	argToken := token
 	if fromFD, ok, err := confine.ReadSpecFromFD(token); ok {
 		if err != nil {
 			return err
 		}
 		token = fromFD
+		if specFD, ok := specDescriptor(argToken); ok {
+			if err := keepOnlyContractDescriptors(specFD); err != nil {
+				return err
+			}
+		}
 	}
 	spec, err := DecodeStageSpec(token)
 	if err != nil {
 		return err
 	}
 	return RunStagePolicy(spec.Policy, spec.WorkerPath, spec.WorkerArgs)
+}
+
+// keepOnlyContractDescriptors marks every descriptor above specFD
+// close-on-exec, so the worker inherits what the launch contract names and
+// not a descriptor its host left open without close-on-exec. See the Linux
+// version.
+func keepOnlyContractDescriptors(specFD int) error {
+	entries, err := os.ReadDir("/dev/fd")
+	if err != nil {
+		return fmt.Errorf("ntconfine: list inherited descriptors: %w", err)
+	}
+	for _, e := range entries {
+		if fd, err := strconv.Atoi(e.Name()); err == nil && fd > specFD {
+			syscall.CloseOnExec(fd)
+		}
+	}
+	return nil
 }
 
 func stageProfilePath(sbpl string) (string, error) {

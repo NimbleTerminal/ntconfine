@@ -26,7 +26,41 @@ untrusted queries).
 | File creation, modification, truncation, chmod/chown/xattr/chattr on readable files (unless under `Policy.WritePaths`; on Linux chmod/chown/xattr are refused there too unless the policy sets `Policy.AllowMetadata`, section 8) | **Speculative execution / CPU side channels** across processes on the same core |
 | Outbound or inbound network connections (`socket`, TCP/UDP, Unix domain sockets), except the one host-owned socket a policy may name in `Policy.ProxySocket` (section 5) and, with `Policy.GPU` on Linux, inbound connections to a socket the worker listens on (section 6) | **Hard kernel RSS/VM enforcement on macOS** (Darwin ignores `setrlimit(RLIMIT_AS)`; macOS hosts must enforce per-request deadlines and payload caps in their IPC protocol) |
 | Terminal escape injection via `/dev/tty` or raw worker `stderr` | |
-| Signaling any process outside the sandbox (`kill`, `tgkill`, `pidfd_send_signal`), and by default any process but the worker's own first one (section 7), or host FD/memory theft (`pidfd_getfd`, `process_vm_readv`, `ptrace`) | |
+| Signaling any process outside the sandbox (`kill`, `tgkill`, `pidfd_send_signal`, or a descriptor's owner), and by default any process but the worker's own first one (section 7), or host FD/memory theft (`pidfd_getfd`, `process_vm_readv`, `ptrace`) | |
+| Reaching other processes of the same user through what the kernel guards by user alone: changing their resource limits, or using their System V shared memory, semaphores and message queues (Linux); listing processes or reading another process's information (macOS) | |
+| Passing a root host's capabilities to the worker: the Linux stage gives up every capability before the worker runs | |
+
+### What a worker can still reach
+
+A worker runs as the host's user, and some of what the kernel allows between processes of
+one user is mediated neither by Landlock nor by the filter. These are known and not closed:
+
+- **Linux: the scheduling of other processes of its user.** A worker can lower their
+  priority and I/O priority, pin them to one CPU, or move them to the idle scheduling
+  class. That slows them; it does not kill them or read them. The filter cannot refuse it
+  without breaking ordinary programs, which address their own threads the same way, by an
+  ID the filter cannot tell from another process's. Where the host runs as root the kernel
+  refuses it, because the worker then holds fewer capabilities than root's processes.
+- **Linux: outliving the helper.** A process the worker starts can leave the worker's
+  process group, and `Helper.Close` kills only that group. It stays confined (Landlock and
+  the filter) but keeps the worker's access: its write paths, its proxy socket, CPU time.
+  Do not hand a worker's writable directories or proxy socket to another task without
+  making sure none of its processes is left. Closing this needs a PID namespace, which is
+  not implemented.
+- **Linux: metadata outside the policy paths.** A worker can tell whether any path exists
+  and read its size, times, owner and extended attributes, and it can watch a directory it
+  cannot list for changes, which shows the names of files created there. File contents
+  and directory listings stay refused.
+- **Linux: `Policy.ExecPaths` is not a boundary against a subverted worker.** It can run
+  any ELF file it may read by handing it to the dynamic loader, which the default policy
+  lets it execute; the loader maps the file instead of executing it. What runs is confined
+  the same way.
+- **Linux: filesystem ioctls on files it may read.** The filter refuses the request codes
+  listed in section 3. Others that a file's owner may issue on a descriptor opened only for
+  reading are not mediated by Landlock, which mediates ioctls on devices only; one example
+  is enabling fs-verity, which makes a file permanently read-only on a filesystem that
+  supports it. Not tested.
+- **macOS: the command line and environment of the process that started it.** See section 4.
 
 ---
 
@@ -92,25 +126,33 @@ threads before loading any worker libraries or executing worker code.
    `StageSpec` over an inherited anonymous pipe (`--stage fd:<N>`), size-capped
    when encoding and when reading (see **Enforced limits**), and closes the
    descriptor immediately after reading. Nothing sensitive appears in
-   `/proc/<pid>/cmdline` or `ps`.
+   `/proc/<pid>/cmdline` or `ps`. Every descriptor above the spec descriptor is
+   then marked close-on-exec, so the worker inherits only what the launch
+   contract names (section 9).
 2. **Resource limits (`setrlimit`):** `RLIMIT_CORE` is set to zero, which
    disables core dumps that could leak memory to disk. `RLIMIT_NOFILE`,
    `RLIMIT_AS`, and `RLIMIT_NPROC` take the defaults under **Enforced limits**
    unless the matching `Policy` field is set, and are clamped to the hard limit.
-3. **Landlock:** `prctl(PR_SET_NO_NEW_PRIVS, 1)` and `landlock_restrict_self`
+3. **Capabilities:** after the Landlock rules are built and before they are
+   applied, the stage clears every capability on every thread (effective,
+   permitted, inheritable and ambient, and the bounding set where it holds the
+   right to) and checks that none is left. A host running as root therefore
+   gives its worker none, and with `no_new_privs` set in the next step
+   `execve` cannot give any back.
+4. **Landlock:** `prctl(PR_SET_NO_NEW_PRIVS, 1)` and `landlock_restrict_self`
    are applied across all OS threads via `syscall.AllThreadsSyscall`. Every
    existing path is canonicalized with `filepath.EvalSymlinks` before its
    `path_beneath` rule is added. On a kernel below the minimum ABI,
    `Probe().Available` is `false`, `Probe().Detail` names the kernel's ABI, and
    `StartHelper`, `Command`, and the stage fail closed with `ErrUnavailable`.
    The exact rights are under **Landlock rules** below.
-4. **Seccomp-BPF:** One filter is installed on all threads with
+5. **Seccomp-BPF:** One filter is installed on all threads with
    `SECCOMP_SET_MODE_FILTER` and `SECCOMP_FILTER_TSYNC`. Its exact contents are
    under **Seccomp filter** below. `execve` stays allowed so the stage can
    start the worker; Landlock limits what can be executed. `ftruncate` is not
    denied because it needs a descriptor already open for writing, which
    Landlock only permits under `Policy.WritePaths`.
-5. **Irreversible post-`restrict()` failure handling:** Once `landlock_restrict_self`
+6. **Irreversible post-`restrict()` failure handling:** Once `landlock_restrict_self`
    succeeds, `RunStagePolicy` never returns to an in-process caller; if
    `seccomp-bpf` or `execve` fails, it writes to `stderr` and calls `os.Exit(1)`.
 
@@ -158,10 +200,13 @@ Network and IPC rights are handled with no allow rules, so they are denied outri
 
 <!-- BEGIN GENERATED:seccomp (edit the code, then run `task security-doc`) -->
 - **Architectures:** `amd64` (`AUDIT_ARCH` `0xc000003e`), `arm64` (`AUDIT_ARCH` `0xc00000b7`). A syscall from any other architecture, or with a number at or above `0x40000000` (the x32 ABI), kills the process.
+- **Syscalls newer than this filter:** every number above `471`, the newest it was reviewed against, returns `ENOSYS`, as on a kernel that does not have the call. The filter allows what it does not list, so a call that a newer kernel adds is refused until it has been looked at.
 - **`clone3`** returns `ENOSYS`, so `glibc` falls back to `clone`, whose flags can be inspected.
-- **`clone`** returns `EPERM` if any namespace flag in `0x7e020080` (`CLONE_NEW*`) is set; ordinary thread and process creation is allowed.
-- **`open`** and **`openat`** return `EPERM` if `O_TRUNC` (`0x200`) is set, unless the policy sets `Policy.AllowTruncate` or `Policy.GPU` (the NVIDIA library opens files of its own process that way). Then they and `truncate` are not filtered, and Landlock's truncate right decides per file.
+- **`clone`** returns `EPERM` if any namespace flag in `0x7e020080` (`CLONE_NEW*`) or `CLONE_PARENT` (`0x8000`) is set; ordinary thread and process creation is allowed. A process made with `CLONE_PARENT` would be a child of the host, which never reaps it.
+- **`open`** and **`openat`** return `EPERM` if `O_TRUNC` (`0x200`) is set, and **`creat`**, which always truncates, returns `EPERM`, unless the policy sets `Policy.AllowTruncate` or `Policy.GPU` (the NVIDIA library opens files of its own process that way). Then they and `truncate` are not filtered, and Landlock's truncate right decides per file.
 - **`ioctl`** returns `EPERM` for these request codes: `FS_IOC_SETFLAGS` (`0x40086602`), `FS_IOC32_SETFLAGS` (`0x40046602`), `FS_IOC_FSSETXATTR` (`0x401c5820`), `TIOCSTI` (`0x5412`).
+- **`prlimit64`** returns `EPERM` unless its first argument is `0` or the worker's own PID. A process may read and change its own resource limits and nobody else's; the kernel would let it change those of any process of the same user, and a CPU limit of one second kills a process.
+- **`fcntl`** with `F_SETOWN` (`8`) or `F_SETOWN_EX` (`15`), and **`ioctl`** with `FIOSETOWN` (`0x8901`), `SIOCSPGRP` (`0x8902`), return `EPERM` where the kernel has no Landlock signal scope (below ABI 6, Linux 6.12). They choose the process that a descriptor's signals go to, and without the scope that could be any process of the same user, with any signal. From ABI 6 the scope keeps those signals inside the sandbox and they are not filtered.
 - **`tgkill`** and **`tkill`** return `EPERM` unless their first argument is the worker's own PID, and **`kill`** is denied outright (below), unless the policy sets `Policy.AllowSignals`. Then none of the three is filtered and Landlock's signal scope decides: a signal reaches only a process in the worker's own sandbox. That needs Landlock ABI 6 (Linux 6.12); on an older kernel a policy that sets it is refused.
 - **`socket`** is denied outright (below) unless the policy sets `Policy.ProxySocket`. Then it is allowed only for domain `AF_UNIX` (`1`) with type `SOCK_STREAM` (`1`), alone or with `SOCK_NONBLOCK` (`0x800`) and `SOCK_CLOEXEC` (`0x80000`); any other domain, type or flag returns `EPERM`.
 - **`socket`** with `Policy.GPU`: also allowed for `AF_UNIX` with type `SOCK_SEQPACKET` (`5`) and the same two flags. The NVIDIA library creates one such socket while starting and fails if it cannot.
@@ -174,6 +219,7 @@ Network and IPC rights are handled with no allow rules, so they are denied outri
   - **Network and IPC:** `socket`, `openat2`.
   - **Cross-process signals and FD/memory inspection:** `kill`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `pidfd_send_signal`, `pidfd_open`, `pidfd_getfd`, `process_vm_readv`, `process_vm_writev`, `process_madvise`, `ptrace`, `kcmp`.
   - **Namespaces, mounts, and root changes:** `unshare`, `setns`, `mount`, `umount2`, `pivot_root`, `chroot`, `open_tree`, `move_mount`, `fsopen`, `fsconfig`, `fsmount`, `fspick`, `mount_setattr`, `open_tree_attr`.
+  - **System V IPC, shared by every process of the same user:** `shmget`, `shmat`, `shmctl`, `shmdt`, `semget`, `semop`, `semtimedop`, `semctl`, `msgget`, `msgsnd`, `msgrcv`, `msgctl`.
   - **Kernel attack surface and keyrings:** `init_module`, `finit_module`, `bpf`, `io_uring_setup`, `io_uring_enter`, `io_uring_register`, `userfaultfd`, `perf_event_open`, `kexec_load`, `kexec_file_load`, `keyctl`, `add_key`, `request_key`.
   - **Filesystem metadata mutation:** `truncate`, `chmod`, `fchmod`, `fchmodat`, `fchmodat2`, `chown`, `lchown`, `fchown`, `fchownat`, `utime`, `utimes`, `futimesat`, `utimensat`, `setxattr`, `lsetxattr`, `fsetxattr`, `setxattrat`, `removexattr`, `lremovexattr`, `fremovexattr`, `removexattrat`, `file_setattr`.
 - **Not present on `arm64`** (the kernel has no such syscall there): `chmod`, `chown`, `lchown`, `utime`, `utimes`, `futimesat`.
@@ -216,14 +262,26 @@ On macOS, `ntconfine` generates a Seatbelt (`(version 1)`) profile via
    readable through `dyld-support.sb`). Both `open(2)` and `stat(2)` on `/etc/passwd`,
    `$HOME`, and `~/.ssh` fail with `EPERM`.
 4. **Denied capabilities:** Network, Mach lookup and registration, POSIX shared
-   memory, writes under `/cores` (core dumps), and the controlling terminal
-   `/dev/tty`. The terminal and network denies are emitted after the path
-   allows. The exact rules are in the example profile below.
+   memory, writes under `/cores` (core dumps), the controlling terminal
+   `/dev/tty`, the table of every process on the machine, and information about
+   any process but the worker itself. The terminal and network denies are
+   emitted after the path allows. The exact rules are in the example profile
+   below. Reading sysctls in general stays allowed, as in Apple's own
+   `system.sb`: the C library and the Go runtime cannot start without them.
 5. **Known OS caveats (`Probe().Deprecated == true`):**
    - Apple marks `/usr/bin/sandbox-exec` as deprecated.
    - The Darwin kernel does not enforce `setrlimit(RLIMIT_AS)`. Hosts on macOS
      must enforce per-request deadlines and payload size bounds in their
      application protocol.
+   - **A worker can read the command line and environment of the process that
+     started it**, through the `kern.procargs2` sysctl. No profile rule found
+     refuses it: a deny by that sysctl's name does not match the query, and
+     taking away sysctls in general stops the worker starting (macOS 27.2,
+     2026-11-21). Keep credentials out of a macOS host's environment and
+     arguments; read them from a file, the keychain, or the host's own
+     configuration after it starts. This matters most with
+     `Policy.ProxySocket`, whose design keeps the credentials in the host
+     (section 5).
 
 ### Example profile
 
@@ -248,6 +306,9 @@ a directory is emitted as `(subpath ...)` where this example shows `(literal ...
 (allow process-exec (literal "/opt/ntconfine-example/worker"))
 (allow signal (target self))
 (allow sysctl-read)
+(deny sysctl-read (sysctl-name-prefix "kern.proc."))
+(deny process-info*)
+(allow process-info* (target self))
 (allow file-read* file-test-existence file-map-executable (literal "/opt/ntconfine-example/worker") (literal "/opt/ntconfine-example/input"))
 (allow file-read* file-write* file-test-existence (literal "/opt/ntconfine-example/output"))
 (allow file-read-metadata file-test-existence (literal "/tmp") (literal "/var") (literal "/private") (literal "/opt/ntconfine-example") (literal "/opt") (literal "/"))
@@ -350,8 +411,8 @@ The exact rules are in the generated regions of sections 2, 3 and 4, rendered fr
   socket's directory can rename another Unix socket onto the name, and its connection then
   reaches that socket. On Linux a worker that
   could replace the socket file would only lose its own access, for the reason above.
-- An older `ntconfine-stage` that does not know the field ignores it, and the worker gets
-  no network: the failure is closed.
+- A stage that does not know the field refuses the spec (section 9). One from v0.2 or
+  earlier ignores it instead, and the worker gets no network: the failure is closed.
 
 ### What it does not do
 
@@ -699,8 +760,24 @@ withholds that, the worker does not start, with `ErrUnavailable` and the reason,
 
 - **Atomic `CLOEXEC` creation:** Parent-child sockets and spec pipes use
   `SOCK_CLOEXEC` / `O_CLOEXEC` atomically on Linux and hold `syscall.ForkLock`
-  (or `SPAWN_LOCK` in Rust) across descriptor creation and `CloseOnExec` / `spawn`
-  on macOS so concurrent child processes never inherit internal descriptors.
+  across descriptor creation and `CloseOnExec` on macOS, so processes the Go
+  runtime starts concurrently never inherit internal descriptors. The Rust
+  client's `SPAWN_LOCK` covers only its own launches: on macOS, where the
+  standard library sets close-on-exec on a socket pair after creating it, a
+  process the Rust host starts at that moment by other means can inherit the
+  host's end of the worker connection.
+- **Only the contract's descriptors reach the worker:** the stage marks every
+  descriptor above the spec descriptor close-on-exec before anything else, on
+  Linux and on macOS, so a descriptor the host or one of its libraries left open
+  without close-on-exec does not reach the worker
+  (`TestStagePassesOnlyContractDescriptors`). Every descriptor the worker needs
+  goes in `ExtraFiles`, below the spec descriptor. On macOS `StartHelper` starts
+  `sandbox-exec` without a stage, so there a Go host must itself open
+  descriptors close-on-exec, as Go does; a cgo library that does not is not
+  covered.
+- **Unknown spec fields are refused:** a stage that receives a `StageSpec` with a
+  field it does not know refuses it instead of ignoring it, because a host newer
+  than its stage may be asking for a restriction the stage cannot apply.
 - **Non-blocking host socket:** The host end of the worker socketpair is placed
   into non-blocking mode (`syscall.SetNonblock(fd, true)`) before wrapping in
   `os.NewFile`, registering it with Go's netpoller so `SetDeadline` and
@@ -710,7 +787,8 @@ withholds that, the worker does not start, with `ErrUnavailable` and the reason,
   with no controlling terminal).
 - **Process-group termination:** `Helper.Close()` and `Process.Close()` close the
   IPC connection, send `SIGKILL` to both `-pid` (the entire process group) and
-  `pid`, and reap the child with `Wait()`.
+  `pid`, and reap the child with `Wait()`. A Linux worker's process that has
+  left the group is not reached (section 1).
 - **Bounded, sanitized `stderr`:** Worker `stderr` is captured into a
   size-capped `BoundedBuffer` (see **Enforced limits**). `Helper.Stderr()`, `Process.Stderr()`, and
   the Rust `Process::stderr()` return it through `SanitizeTerminalText`, which

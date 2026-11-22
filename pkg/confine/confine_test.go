@@ -4,6 +4,7 @@
 package confine
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"path/filepath"
 	"runtime"
@@ -48,6 +49,34 @@ func TestEncodeDecodeStageSpec(t *testing.T) {
 	}
 	if _, err := DecodeStageSpec(badVer); err == nil {
 		t.Fatal("DecodeStageSpec accepted unsupported version 99")
+	}
+}
+
+// A stage refuses a spec with a field it does not know: the host may be
+// asking for a restriction this stage cannot apply. Every field the other
+// encoders write (the Rust client, and the example in USAGE.md) is known.
+func TestDecodeStageSpecRefusesUnknownFields(t *testing.T) {
+	enc := func(body string) string { return base64.RawURLEncoding.EncodeToString([]byte(body)) }
+	for name, body := range map[string]string{
+		"rust client, every field": `{"version":1,"worker_path":"/bin/true","worker_args":["-x"],"policy":{"read_paths":["/usr/lib"],"write_paths":[],"exec_paths":["/bin/true"],"allow_unsandboxed":false,"max_address_space":0,"max_open_files":0,"max_processes":0,"proxy_socket":"/run/p.sock","allow_truncate":true,"allow_signals":true,"allow_metadata":true,"gpu":true}}`,
+		"usage example":            `{"version":1,"policy":{"read_paths":["/usr/lib"],"write_paths":[],"exec_paths":["/bin/true"],"allow_unsandboxed":false,"max_address_space":4294967296,"max_open_files":256,"max_processes":64,"proxy_socket":"","allow_truncate":false,"allow_signals":false,"allow_metadata":false,"gpu":false,"camera":false},"worker_path":"/bin/true","worker_args":["--worker"]}`,
+		"trailing whitespace":      `{"worker_path":"/bin/true","policy":{"exec_paths":["/bin/true"]}}` + " \n",
+	} {
+		if _, err := DecodeStageSpec(enc(body)); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	for name, body := range map[string]string{
+		"unknown policy field": `{"worker_path":"/bin/true","policy":{"exec_paths":["/bin/true"],"deny_everything":true}}`,
+		"unknown top field":    `{"worker_path":"/bin/true","policy":{"exec_paths":["/bin/true"]},"sandbox_level":2}`,
+	} {
+		_, err := DecodeStageSpec(enc(body))
+		if err == nil || !strings.Contains(err.Error(), "does not know") {
+			t.Errorf("%s: err = %v, want a refusal naming the unknown field", name, err)
+		}
+	}
+	if _, err := DecodeStageSpec(enc(`{"worker_path":"/bin/true","policy":{}} {"worker_path":"/x"}`)); err == nil {
+		t.Error("accepted a second JSON value after the spec")
 	}
 }
 

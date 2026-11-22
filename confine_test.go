@@ -551,7 +551,7 @@ func TestSeccompBPFSimulator(t *testing.T) {
 		enosysCode = 38
 	)
 	denied := []uintptr{nrKill, nrUnshare}
-	prog := compileSeccompProgram(denied, nrClone, nrClone3, nrOpen, nrOpenat, nrIoctl, nrTgkill, nrTkill, nil, auditArchX8664, selfPID, epermCode, enosysCode)
+	prog := compileSeccompProgram(denied, nrClone, nrClone3, nrOpen, nrOpenat, nrIoctl, nrTgkill, nrTkill, deniedIoctls, nil, auditArchX8664, selfPID, newestReviewedSyscall, epermCode, enosysCode)
 	wantEperm := uint32(seccompRetErrno | epermCode)
 	wantEnosys := uint32(seccompRetErrno | enosysCode)
 
@@ -589,7 +589,7 @@ func TestSeccompBPFSimulator(t *testing.T) {
 	if got := evalSeccompBPF(t, prog, nrIoctl, auditArchX8664, 3, 0, fionbio, 0); got != seccompRetAllow {
 		t.Fatalf("ioctl(FIONBIO) = %#x, want %#x", got, seccompRetAllow)
 	}
-	for _, flag := range []uint32{0x10000000, 0x00020000, 0x20000000, 0x40000000, 0x00000080} {
+	for _, flag := range []uint32{0x10000000, 0x00020000, 0x20000000, 0x40000000, 0x00000080, cloneParent} {
 		if got := evalSeccompBPF(t, prog, nrClone, auditArchX8664, flag, 0, 0, 0); got != wantEperm {
 			t.Fatalf("clone with flag %#x = %#x, want %#x", flag, got, wantEperm)
 		}
@@ -610,6 +610,12 @@ func TestSeccompBPFSimulator(t *testing.T) {
 	}
 	if got := evalSeccompBPF(t, prog, nrRead, auditArchX8664, 0, 0, 0, 0); got != seccompRetAllow {
 		t.Fatalf("read = %#x, want %#x", got, seccompRetAllow)
+	}
+	if got := evalSeccompBPF(t, prog, newestReviewedSyscall, auditArchX8664, 0, 0, 0, 0); got != seccompRetAllow {
+		t.Fatalf("syscall %d = %#x, want %#x", newestReviewedSyscall, got, seccompRetAllow)
+	}
+	if got := evalSeccompBPF(t, prog, newestReviewedSyscall+1, auditArchX8664, 0, 0, 0, 0); got != wantEnosys {
+		t.Fatalf("syscall %d = %#x, want %#x (ENOSYS)", newestReviewedSyscall+1, got, wantEnosys)
 	}
 }
 
