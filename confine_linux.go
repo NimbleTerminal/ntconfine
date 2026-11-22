@@ -312,6 +312,11 @@ func helperCommand(cfg HelperConfig, workerPath string, ephemeral bool) (*exec.C
 	if err != nil {
 		return nil, nil, err
 	}
+	// The stage runs before any confinement: a worker that could rewrite it
+	// would control the next worker started through it.
+	if err := cfg.Policy.CheckOutsideWritePaths(stagePath); err != nil {
+		return nil, nil, err
+	}
 	// A host that re-executes itself as the stage can tell now that the stage
 	// would refuse to run. Reporting it here names the cause; otherwise the
 	// caller sees only its connection to the worker close.
@@ -424,6 +429,9 @@ func RunStage(args []string) error {
 		if err := spec.Policy.Validate(); err != nil {
 			return err
 		}
+		if err := refuseWritableStage(spec.Policy); err != nil {
+			return err
+		}
 		if cgoLinked() {
 			return ErrCgoStage
 		}
@@ -532,6 +540,12 @@ func runStagePolicy(pol Policy, workerPath string, workerArgs []string, inNamesp
 	}
 	if pol.AllowMetadata && !inNamespace {
 		return fmt.Errorf("%w: Policy.AllowMetadata needs the stage to be started through RunStage", ErrUnavailable)
+	}
+	// In the namespace the outer stage has checked this already.
+	if !inNamespace {
+		if err := refuseWritableStage(pol); err != nil {
+			return err
+		}
 	}
 	// Checked before anything is applied: in a cgo-linked stage the Landlock
 	// and seccomp calls below cannot reach every thread and would fail with a

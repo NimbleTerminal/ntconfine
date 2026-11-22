@@ -25,11 +25,55 @@ fn main() {
         return;
     }
 
-    println!("running 2 tests");
+    println!("running 3 tests");
     test_rust_stage_confinement();
     println!("test test_rust_stage_confinement ... ok");
     test_rust_agent_policy_fields();
-    println!("test test_rust_agent_policy_fields ... ok\n\ntest result: ok. 2 passed; 0 failed");
+    println!("test test_rust_agent_policy_fields ... ok");
+    test_rust_refuses_write_paths_over_binaries();
+    println!("test test_rust_refuses_write_paths_over_binaries ... ok\n\ntest result: ok. 3 passed; 0 failed");
+}
+
+/// A policy that lets the worker write where the stage or this program is
+/// would let it run its code unconfined the next time either starts, so
+/// `start_stage` refuses it before starting anything.
+fn test_rust_refuses_write_paths_over_binaries() {
+    let stage_bin = std::fs::canonicalize(stage_binary()).expect("stage binary");
+    let exe =
+        std::fs::canonicalize(std::env::current_exe().expect("current_exe")).expect("canonicalize");
+    for (name, covered) in [("the stage", &stage_bin), ("this program", &exe)] {
+        let dir = covered
+            .parent()
+            .expect("parent")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let mut pol = Policy::default_policy();
+        pol.exec_paths.push(exe.to_str().unwrap().to_string());
+        pol.write_paths.push(dir.clone());
+        let spec = StageSpec::new(
+            exe.to_str().unwrap(),
+            vec!["--rust-worker-sleep".to_string()],
+            pol,
+        );
+        match start_stage(&stage_bin, &spec) {
+            Ok(mut proc) => {
+                let _ = proc.close();
+                panic!("write_paths [{dir}] covering {name}: started, want it refused");
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let want = format!(
+                    "would let the worker change {}, which runs outside the sandbox",
+                    covered.display()
+                );
+                assert!(
+                    msg.contains(&want),
+                    "write_paths [{dir}] covering {name}: {msg}; want {want:?}"
+                );
+            }
+        }
+    }
 }
 
 /// Connects to a Unix socket and reads the greeter's line, so "true" means

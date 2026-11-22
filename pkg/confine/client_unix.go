@@ -100,6 +100,17 @@ func StartStageIn(stagePath string, stageArgs []string, dir string, spec StageSp
 	if err := spec.Policy.Validate(); err != nil {
 		return nil, err
 	}
+	stage, err := verifyStageBinary(stagePath)
+	if err != nil {
+		return nil, err
+	}
+	host, err := os.Executable()
+	if err != nil {
+		return nil, fmt.Errorf("ntconfine: find this program's executable: %w", err)
+	}
+	if err := spec.Policy.CheckOutsideWritePaths(stage, host); err != nil {
+		return nil, err
+	}
 	specB64, err := EncodeStageSpec(spec)
 	if err != nil {
 		return nil, err
@@ -131,7 +142,7 @@ func StartStageIn(stagePath string, stageArgs []string, dir string, spec StageSp
 	args = append(args, stageArgs...)
 	args = append(args, StageArg, fmt.Sprintf("fd:%d", specFD))
 
-	cmd := exec.Command(stagePath, args...)
+	cmd := exec.Command(stage, args...)
 	stderr := NewBoundedBuffer(MaxStderrBytes)
 	cmd.Stderr = stderr
 	cmd.Env = []string{}

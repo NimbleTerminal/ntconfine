@@ -546,6 +546,9 @@ func RunStagePolicy(pol Policy, workerPath string, workerArgs []string) error {
 	if err := pol.Validate(); err != nil {
 		return err
 	}
+	if err := refuseWritableStage(pol); err != nil {
+		return err
+	}
 	resolvedWorker, err := VerifyBinary(workerPath)
 	if err != nil {
 		return err

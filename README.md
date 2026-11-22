@@ -58,8 +58,17 @@ CGO_ENABLED=0 go build -o bin/ntconfine-stage ./cmd/ntconfine-stage
 
 Tagged `v*` releases publish `ntconfine-stage` archives for Linux and macOS
 (`amd64` and `arm64`), with SHA-256 checksums, usage documentation, and licenses.
-The macOS binaries are Developer ID signed and notarized. Windows remains a
-library cross-build target; there is no supported Windows confinement stage.
+The macOS binaries are Developer ID signed and notarized. Every archive, Linux
+and macOS, also has a signed build-provenance attestation, which shows it was
+built by this repository's release workflow from the tagged commit. Check one
+with the GitHub CLI before installing it:
+
+```sh
+gh attestation verify ntconfine_<version>_linux_amd64.tar.gz --repo NimbleTerminal/ntconfine
+```
+
+Windows remains a library cross-build target; there is no supported Windows
+confinement stage.
 
 The release workflow uses GoReleaser v2 (Pro is not required) and the checked-in
 `go.work` so both Go modules are built from the same commit. It requires the same

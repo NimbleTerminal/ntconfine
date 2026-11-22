@@ -28,6 +28,7 @@ untrusted queries).
 | Terminal escape injection via `/dev/tty` or raw worker `stderr` | |
 | Signaling any process outside the sandbox (`kill`, `tgkill`, `pidfd_send_signal`, or a descriptor's owner), and by default any process but the worker's own first one (section 7), or host FD/memory theft (`pidfd_getfd`, `process_vm_readv`, `ptrace`) | |
 | Reaching other processes of the same user through what the kernel guards by user alone: changing their resource limits, or using their System V shared memory, semaphores and message queues (Linux); listing processes or reading another process's information (macOS) | |
+| Rewriting a binary that later runs outside the sandbox, the stage or the host's own executable: a policy that would allow it is refused (section 2) | |
 | Reading the environment the host was started with: on Linux any process's outside the sandbox, on macOS that of every process that links `ntconfine` (section 4) | |
 | Passing a root host's capabilities to the worker: the Linux stage gives up every capability before the worker runs | |
 
@@ -95,6 +96,36 @@ executables:
      is owned by the current effective UID or `root` (`uid == 0`), and resides
      in a parent directory that is either not world-writable or has the sticky
      bit (`+t`) set.
+   - Every client checks the stage binary this way before starting it: the
+     root package, `pkg/confine`'s `StartStage`, and the Rust client's
+     `start_stage`. `pkg/confine` then runs the resolved path it checked.
+4. **No worker can rewrite a binary that runs outside the sandbox.** The
+   stage runs before any confinement, and the host is not confined at all.
+   A worker that could change either would have its own code run unconfined
+   the next time that binary starts. So a policy whose `WritePaths` would
+   let the worker change the stage binary or the host's own executable is
+   refused before anything starts. `Policy.CheckOutsideWritePaths` makes the
+   check. The root package's `StartHelper` and `Command` check the host, and
+   on Linux the stage. `pkg/confine`'s `StartStage` and the Rust client check
+   both. The stage checks itself as well, so a host in any language is
+   covered.
+   - A file counts as changeable when it, or any directory above it, is a
+     `WritePaths` entry. Files are compared, not names, as Landlock compares
+     them: a symbolic link, a bind mount, a macOS firmlink or a name in
+     another case does not hide a match.
+   - A file with a second hard link can be changed through that link,
+     wherever it is. A binary owned by this user with more than one link is
+     therefore refused while the policy has any write path.
+   - Binaries the worker runs, such as `WorkerPath` and `ExecPaths`, are not
+     included. A worker that rewrites one only changes what later runs inside
+     the same sandbox.
+   - Programs the host itself starts later are not included either: no
+     library can know them. Keep them outside `WritePaths`.
+
+   (`TestStartRefusesAPolicyThatCouldRewriteTheHost`,
+   `TestStartRefusesAPolicyThatCouldRewriteTheStage`,
+   `TestStageRefusesAPolicyThatCouldRewriteIt`,
+   `TestCheckOutsideWritePaths`.)
 
 ---
 

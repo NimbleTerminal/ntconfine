@@ -244,6 +244,12 @@ func run(stageBin, workerBin, inputDir string) error {
 Use `confine.StartStageIn(stageBin, nil, dir, spec)` when the worker needs a
 specific working directory (required when `Policy.GPU` is `true`).
 
+Before starting anything, `StartStage` checks the stage binary the way the root
+package's `VerifyBinary` does: a regular executable, not group- or world-writable,
+not set-ID, owned by you or root. It then runs the path it resolved. It also
+refuses a policy whose `WritePaths` would let the worker change the stage or your
+own program (see below).
+
 ---
 
 ## Policy Options for Agent Workloads
@@ -301,6 +307,13 @@ Things to know before relying on them:
 - **A worker cannot make connections, name a socket or listen**, apart from the proxy
   socket. Hand it any other connection as an inherited descriptor in
   `HelperConfig.ExtraFiles`. It also cannot create a datagram socket pair.
+- **`WritePaths` must not reach the stage binary or the host's own executable.** Both run
+  outside the sandbox, so a worker that could rewrite one would have its code run
+  unconfined the next time it starts. Such a policy is refused before anything starts, by
+  every client and by the stage itself. A directory above the binary counts, however it
+  is named, and so does a second hard link to a binary you own. Install binaries outside
+  the directories a worker may write; in the single-binary pattern, that means outside
+  the worker's scratch directory (`SECURITY.md` section 2).
 - **The proxy socket must not be under a `WritePaths` entry**, must exist before the worker
   starts, and on Linux must not be recreated while a worker is running: the worker's access
   belongs to the socket file that existed at start.

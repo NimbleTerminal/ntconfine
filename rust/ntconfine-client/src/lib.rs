@@ -183,6 +183,64 @@ fn verify_binary(path: &Path) -> io::Result<std::path::PathBuf> {
     Ok(resolved)
 }
 
+/// Refuses a policy under which a worker could change any of `files`, as the
+/// Go `Policy.CheckOutsideWritePaths` does. The stage and the host's own
+/// executable run outside the sandbox, so a worker that could rewrite one of
+/// them would have its code run unconfined the next time it starts.
+///
+/// A file counts as changeable when it, or any directory above it, is a
+/// `write_paths` entry. Files are compared by device and inode, not by name,
+/// so a symbolic link, a bind mount, a macOS firmlink or a name in another
+/// case does not hide a match. A file of this user's with more than one hard
+/// link could be changed through another link anywhere, so it is refused
+/// while any write path exists. A write path that does not exist yet is
+/// ignored.
+fn check_outside_write_paths(
+    write_paths: &[String],
+    files: &[std::path::PathBuf],
+) -> io::Result<()> {
+    let mut entries = Vec::new();
+    for w in write_paths {
+        match std::fs::metadata(w) {
+            Ok(meta) => entries.push((w, meta.dev(), meta.ino())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("ntconfine: examine write path {w}: {e}"),
+                ))
+            }
+        }
+    }
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let euid = unsafe { geteuid() };
+    for file in files {
+        let resolved = std::fs::canonicalize(file)?;
+        let meta = std::fs::metadata(&resolved)?;
+        if meta.nlink() > 1 && meta.uid() == euid {
+            return Err(invalid_input(format!(
+                "ntconfine: {} runs outside the sandbox and has more than one hard link, so a worker may be able to change it through another; give it a single link",
+                resolved.display()
+            )));
+        }
+        for dir in resolved.ancestors() {
+            let meta = std::fs::metadata(dir)?;
+            if let Some((w, _, _)) = entries
+                .iter()
+                .find(|(_, dev, ino)| *dev == meta.dev() && *ino == meta.ino())
+            {
+                return Err(invalid_input(format!(
+                    "ntconfine: write_paths entry {w} would let the worker change {}, which runs outside the sandbox",
+                    resolved.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Makes untrusted process output safe to print on a terminal, matching the Go
 /// `confine.SanitizeTerminalText`: removes whole ANSI escape sequences, all
 /// other C0/C1 controls except newline and tab, DEL, Unicode bidirectional
@@ -553,6 +611,10 @@ pub fn start_stage_in(
     }
     let stage_path = verify_binary(stage_path)?;
     spec.validate()?;
+    check_outside_write_paths(
+        &spec.policy.write_paths,
+        &[stage_path.clone(), std::env::current_exe()?],
+    )?;
     hide_environment();
     match dir {
         Some(dir) => match dir.to_str() {
@@ -830,6 +892,64 @@ extern "C" {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A write path covers a file when it is the file, or a directory above
+    /// it, however it is named; a file of this user's with a second hard link
+    /// is refused, since the other link could be anywhere.
+    #[test]
+    fn check_outside_write_paths_compares_files() {
+        let base = std::env::temp_dir().join(format!("ntc-writable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("bin")).unwrap();
+        std::fs::create_dir_all(base.join("other")).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        let bin = base.join("bin").join("stage");
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        let link = base.join("other").join("to-bin");
+        std::os::unix::fs::symlink(base.join("bin"), &link).unwrap();
+        let s = |p: &std::path::Path| p.to_str().unwrap().to_string();
+        let files = [bin.clone()];
+        for (name, write, cover) in [
+            ("no write paths", vec![], None),
+            ("a sibling directory", vec![s(&base.join("other"))], None),
+            (
+                "a write path that does not exist",
+                vec![s(&base.join("absent"))],
+                None,
+            ),
+            (
+                "the file's directory",
+                vec![s(&base.join("bin"))],
+                Some(s(&base.join("bin"))),
+            ),
+            ("a directory further up", vec![s(&base)], Some(s(&base))),
+            ("the file itself", vec![s(&bin)], Some(s(&bin))),
+            (
+                "a symbolic link to the file's directory",
+                vec![s(&link)],
+                Some(s(&link)),
+            ),
+        ] {
+            let got = check_outside_write_paths(&write, &files);
+            match cover {
+                None => assert!(got.is_ok(), "{name}: {got:?}, want no error"),
+                Some(entry) => {
+                    let msg = got.expect_err(name).to_string();
+                    assert!(
+                        msg.contains(&format!("entry {entry} would let")),
+                        "{name}: {msg}"
+                    );
+                }
+            }
+        }
+        std::fs::hard_link(&bin, base.join("other").join("hard")).unwrap();
+        let msg = check_outside_write_paths(&[s(&base.join("other"))], &files)
+            .expect_err("second hard link")
+            .to_string();
+        assert!(msg.contains("more than one hard link"), "{msg}");
+        assert!(check_outside_write_paths(&[], &files).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn sanitize_strips_sequences_and_bidi() {

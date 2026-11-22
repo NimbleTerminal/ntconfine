@@ -64,6 +64,19 @@ func verifyBinaryPlatform(resolved string, st os.FileInfo) error {
 	return nil
 }
 
+// refuseWritableStage returns an error if a worker under pol could rewrite
+// the executable of this stage. The stage runs before any confinement, so
+// whoever rewrote it would control every worker started through it later.
+// The stage checks this itself so that it holds whatever language the host
+// is written in.
+func refuseWritableStage(pol Policy) error {
+	self, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("ntconfine: find the stage's executable: %w", err)
+	}
+	return pol.CheckOutsideWritePaths(self)
+}
+
 // Command constructs the confined (or unsandboxed fallback when
 // Policy.AllowUnsandboxed is true and OS enforcement is unavailable) *exec.Cmd
 // for a worker without starting it or attaching a socketpair. It sets an empty
@@ -109,6 +122,16 @@ func commandWithMode(cfg HelperConfig, ephemeral bool) (*exec.Cmd, Support, *con
 		// Without a readable working directory a process that touches the
 		// GPU dies at start-up with no message. Say why instead.
 		return nil, Support{}, nil, nil, errors.New("ntconfine: a policy that grants the GPU needs HelperConfig.Dir set to a directory the worker may read")
+	}
+	// A worker that could rewrite this program would have its code run
+	// unconfined the next time the program starts. (On Linux the stage
+	// binary is checked in helperCommand, and by the stage itself.)
+	host, err := os.Executable()
+	if err != nil {
+		return nil, Support{}, nil, nil, fmt.Errorf("ntconfine: find this program's executable: %w", err)
+	}
+	if err := cfg.Policy.CheckOutsideWritePaths(host); err != nil {
+		return nil, Support{}, nil, nil, err
 	}
 	enforced := sup.Available
 	var (

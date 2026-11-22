@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"nimbleterminal.dev/ntconfine/pkg/confine"
@@ -127,6 +128,11 @@ func wantAllRefused(t *testing.T, what string, got map[string]string, names ...s
 // tempWriter is a policy for the test binary whose worker may write the whole
 // temporary directory, as an agent workload's often may. That directory is
 // also where the sandbox profiles are kept.
+//
+// Go builds the test binary in the temporary directory as well, and a policy
+// that lets a worker rewrite its host's program is refused. So for the test's
+// duration the temporary directory is a fresh one, with a fresh profile
+// directory in it, and the test binary stays outside.
 func tempWriter(t *testing.T) (pol Policy, exe, tmp string) {
 	t.Helper()
 	if !Available() {
@@ -139,19 +145,33 @@ func tempWriter(t *testing.T) (pol Policy, exe, tmp string) {
 	if exe, err = filepath.EvalSymlinks(exe); err != nil {
 		t.Fatal(err)
 	}
-	if tmp, err = filepath.EvalSymlinks(os.TempDir()); err != nil {
+	if tmp, err = filepath.EvalSymlinks(t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("TMPDIR", tmp)
+	saved := sharedProfileDir
+	sharedProfileDir = sync.OnceValues(func() (string, error) { return os.MkdirTemp("", "ntconfine-sbpl-*") })
+	t.Cleanup(func() { sharedProfileDir = saved })
 	pol = DefaultPolicy(exe)
 	pol.WritePaths = []string{tmp}
 	return pol, exe, tmp
+}
+
+// requireUnder fails the test unless profile is inside the writable tmp:
+// otherwise the worker is refused it for another reason and the test tests
+// nothing.
+func requireUnder(t *testing.T, profile, tmp string) {
+	t.Helper()
+	if !strings.HasPrefix(profile, tmp+"/") {
+		t.Fatalf("the profile %s is not in the writable directory %s, so this tests nothing", profile, tmp)
+	}
 }
 
 // A worker that may write the temporary directory must not be able to change
 // the profile a later worker with the same policy will be started under. If
 // it could, it would replace it with one that allows everything.
 func TestDarwinWorkerCannotChangeACachedProfile(t *testing.T) {
-	pol, exe, _ := tempWriter(t)
+	pol, exe, tmp := tempWriter(t)
 	first, _, err := Command(HelperConfig{Policy: pol, WorkerPath: exe, WorkerArgs: []string{profileFileMarker, "stdout", "read", "/etc/hosts"}})
 	if err != nil {
 		t.Fatal(err)
@@ -160,6 +180,7 @@ func TestDarwinWorkerCannotChangeACachedProfile(t *testing.T) {
 		t.Fatalf("unexpected sandbox-exec arguments %q", first.Args)
 	}
 	profile := first.Args[2]
+	requireUnder(t, profile, tmp)
 	before, err := os.ReadFile(profile)
 	if err != nil {
 		t.Fatal(err)
@@ -198,7 +219,7 @@ func TestDarwinWorkerCannotChangeACachedProfile(t *testing.T) {
 // the same moment must not be able to write it either, so it has to live
 // where no worker can write.
 func TestDarwinWorkerCannotChangeAStartHelperProfile(t *testing.T) {
-	pol, exe, _ := tempWriter(t)
+	pol, exe, tmp := tempWriter(t)
 	h, err := StartHelper(HelperConfig{Policy: pol, WorkerPath: exe, WorkerArgs: []string{profileFileMarker, "conn", "file", "-"}})
 	if err != nil {
 		t.Fatal(err)
@@ -208,6 +229,7 @@ func TestDarwinWorkerCannotChangeAStartHelperProfile(t *testing.T) {
 		t.Fatalf("unexpected sandbox-exec arguments %q", h.cmd.Args)
 	}
 	profile := h.cmd.Args[2]
+	requireUnder(t, profile, tmp)
 	before, err := os.ReadFile(profile)
 	if err != nil {
 		t.Fatal(err)

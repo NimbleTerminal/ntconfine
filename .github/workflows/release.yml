@@ -40,6 +40,8 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: write
+    outputs:
+      checksums: ${{ steps.checksums.outputs.list }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -70,3 +72,35 @@ jobs:
           MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
           MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
           MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+      - name: Pass the archive checksums to the provenance job
+        id: checksums
+        run: |
+          {
+            echo 'list<<END_OF_CHECKSUMS'
+            cat dist/checksums.txt
+            echo 'END_OF_CHECKSUMS'
+          } >> "$GITHUB_OUTPUT"
+  # Signed build provenance for every archive, Linux and macOS, recorded with
+  # GitHub's artifact attestations: `gh attestation verify <archive> --repo
+  # NimbleTerminal/ntconfine` checks that it was built by this workflow from
+  # the tagged commit. A job of its own, so that it alone may request a
+  # signing identity, and so that it can be re-run if it fails after the
+  # release is published.
+  provenance:
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - name: Write the archive checksums
+        env:
+          CHECKSUMS: ${{ needs.release.outputs.checksums }}
+        run: printf '%s\n' "$CHECKSUMS" > checksums.txt
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: checksums.txt
