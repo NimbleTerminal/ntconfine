@@ -61,8 +61,9 @@ func processInfoWorker() {
 
 // A macOS worker cannot list the machine's processes or read another
 // process's information, and can still read its own. (Its host's command
-// line and environment remain readable through kern.procargs2, which the
-// profile cannot refuse; SECURITY.md section 4.)
+// line remains readable through kern.procargs2, which the profile cannot
+// refuse, and its environment is withheld from it: SECURITY.md section 4,
+// TestDarwinWorkerCannotReadTheEnvironmentOfAnNtconfineProcess.)
 func TestDarwinWorkerCannotListOrInspectOtherProcesses(t *testing.T) {
 	if !Available() {
 		if os.Getenv("NT_REQUIRE_SANDBOX") == "1" {

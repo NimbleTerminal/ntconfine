@@ -94,8 +94,12 @@ func Probe() Support {
 			ProxySocket: capped >= resolveUnixMinABI,
 			Signals:     capped >= scopeMinABI,
 			GPU:         len(gpuDeviceNodes()) > 0,
-			Deprecated:  false,
-			Detail:      detail,
+			// Reading another process's environment needs ptrace access
+			// to it, and Landlock refuses that for any process outside
+			// the worker's own sandbox.
+			HostEnvironmentHidden: true,
+			Deprecated:            false,
+			Detail:                detail,
 		}
 	}
 	detail := "Linux Landlock is unavailable on this kernel"

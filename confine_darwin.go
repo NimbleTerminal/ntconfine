@@ -59,8 +59,10 @@ func Probe() Support {
 			ProxySocket: true,
 			Signals:     true,
 			GPU:         true,
-			Deprecated:  true,
-			Detail:      "macOS /usr/bin/sandbox-exec (deprecated by Apple; denies network, mach-lookup, /dev/tty, /Users, /private/etc, and unlisted paths)",
+			// pkg/confine marked this process restricted as it started.
+			HostEnvironmentHidden: hostEnvironmentHidden(),
+			Deprecated:            true,
+			Detail:                "macOS /usr/bin/sandbox-exec (deprecated by Apple; denies network, mach-lookup, /dev/tty, /Users, /private/etc, and unlisted paths)",
 		}
 	}
 	return Support{

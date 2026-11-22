@@ -70,6 +70,15 @@ var EncodeStageSpec = confine.EncodeStageSpec
 // DecodeStageSpec decodes a raw URL-safe base64 StageSpec token.
 var DecodeStageSpec = confine.DecodeStageSpec
 
+// HideCommandLine overwrites the arguments this process was started with, so
+// that no other process, a confined worker included, can read them, while
+// os.Args keeps copies. On macOS every process of a user can read the command
+// line of every other, and no sandbox profile refuses it. Call it first thing
+// in main, before parsing flags: a string taken from the arguments earlier
+// reads as zero bytes afterwards. It returns whether the arguments are hidden.
+// See confine.HideCommandLine for the details and limits.
+var HideCommandLine = confine.HideCommandLine
+
 // DefaultPolicy returns the standard worker policy for helperBin reading from
 // readPaths (such as a private staging directory and any resolved input file).
 // WritePaths is nil and AllowUnsandboxed is false.

@@ -553,6 +553,7 @@ pub fn start_stage_in(
     }
     let stage_path = verify_binary(stage_path)?;
     spec.validate()?;
+    hide_environment();
     match dir {
         Some(dir) => match dir.to_str() {
             Some(d) => validate_clean_abs_path(d)?,
@@ -688,6 +689,28 @@ pub fn start_stage_in(
 
 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
+/// macOS gives every process the command line and environment of every other
+/// process of its user (the `kern.procargs2` sysctl), and no sandbox profile
+/// refuses it, so a confined worker could read everything its host was started
+/// with. The kernel leaves the environment out when the process asked about
+/// is marked restricted, as Apple's own programs are, and System Integrity
+/// Protection is on. The host marks itself before it starts its first worker,
+/// as the Go packages do when the process starts. The mark lasts until the
+/// process exits and is not inherited by the programs it runs; it also keeps
+/// dtrace from attaching. The command line stays readable.
+#[cfg(target_os = "macos")]
+fn hide_environment() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    const CS_OPS_MARKRESTRICT: u32 = 8;
+    ONCE.call_once(|| unsafe {
+        let _ = csops(getpid(), CS_OPS_MARKRESTRICT, std::ptr::null_mut(), 0);
+    });
+}
+
+/// Elsewhere a confined worker cannot read another process's environment.
+#[cfg(not(target_os = "macos"))]
+fn hide_environment() {}
+
 #[cfg(target_os = "linux")]
 fn os_pipe() -> io::Result<(std::fs::File, std::fs::File)> {
     let mut fds = [0 as c_int; 2];
@@ -798,6 +821,10 @@ extern "C" {
     fn setsid() -> c_int;
     fn geteuid() -> u32;
     fn kill(pid: c_int, sig: c_int) -> c_int;
+    #[cfg(target_os = "macos")]
+    fn getpid() -> c_int;
+    #[cfg(target_os = "macos")]
+    fn csops(pid: c_int, ops: u32, useraddr: *mut std::ffi::c_void, usersize: usize) -> c_int;
 }
 
 #[cfg(test)]

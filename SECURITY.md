@@ -28,6 +28,7 @@ untrusted queries).
 | Terminal escape injection via `/dev/tty` or raw worker `stderr` | |
 | Signaling any process outside the sandbox (`kill`, `tgkill`, `pidfd_send_signal`, or a descriptor's owner), and by default any process but the worker's own first one (section 7), or host FD/memory theft (`pidfd_getfd`, `process_vm_readv`, `ptrace`) | |
 | Reaching other processes of the same user through what the kernel guards by user alone: changing their resource limits, or using their System V shared memory, semaphores and message queues (Linux); listing processes or reading another process's information (macOS) | |
+| Reading the environment the host was started with: on Linux any process's outside the sandbox, on macOS that of every process that links `ntconfine` (section 4) | |
 | Passing a root host's capabilities to the worker: the Linux stage gives up every capability before the worker runs | |
 
 ### What a worker can still reach
@@ -60,7 +61,12 @@ one user is mediated neither by Landlock nor by the filter. These are known and 
   reading are not mediated by Landlock, which mediates ioctls on devices only; one example
   is enabling fs-verity, which makes a file permanently read-only on a filesystem that
   supports it. Not tested.
-- **macOS: the command line and environment of the process that started it.** See section 4.
+- **macOS: the command line of every process of its user, and the environment of most of
+  them.** Only a process marked restricted keeps its environment to itself: Apple's own
+  programs, and every process that links `ntconfine`, including the host. Other programs'
+  environments are readable, and through them anything a shell exported to the programs
+  it started. A Go host can hide its own command line by calling `HideCommandLine` first
+  thing in `main`. See section 4.
 
 ---
 
@@ -264,7 +270,8 @@ On macOS, `ntconfine` generates a Seatbelt (`(version 1)`) profile via
 4. **Denied capabilities:** Network, Mach lookup and registration, POSIX shared
    memory, writes under `/cores` (core dumps), the controlling terminal
    `/dev/tty`, the table of every process on the machine, and information about
-   any process but the worker itself. The terminal and network denies are
+   any process but the worker itself, apart from the two sysctls item 5
+   describes, which the sandbox does not mediate. The terminal and network denies are
    emitted after the path allows. The exact rules are in the example profile
    below. Reading sysctls in general stays allowed, as in Apple's own
    `system.sb`: the C library and the Go runtime cannot start without them.
@@ -273,13 +280,58 @@ On macOS, `ntconfine` generates a Seatbelt (`(version 1)`) profile via
    - The Darwin kernel does not enforce `setrlimit(RLIMIT_AS)`. Hosts on macOS
      must enforce per-request deadlines and payload size bounds in their
      application protocol.
-   - **A worker can read the command line and environment of the process that
-     started it**, through the `kern.procargs2` sysctl. No profile rule found
-     refuses it: a deny by that sysctl's name does not match the query, and
-     taking away sysctls in general stops the worker starting (macOS 27.2,
-     2026-11-21). Keep credentials out of a macOS host's environment and
-     arguments; read them from a file, the keychain, or the host's own
-     configuration after it starts. This matters most with
+   - **The kernel gives a worker the command line of every process of its
+     user, and the environment of most**, through the `kern.procargs2`
+     sysctl. It also looks up any process by its ID for the worker
+     (`kern.proc.pid`). The sandbox does not consult the profile for either.
+     Denying them by name or by prefix fails, and so does denying sysctls by
+     default, though the same rules refuse other sysctls (macOS 27.2,
+     2026-11-21).
+
+     **The host's environment is withheld.** The kernel leaves out the
+     environment of a process marked restricted, while System Integrity
+     Protection is on. Apple's own programs carry the mark. Every process that
+     links `ntconfine` marks itself as it starts: a Go host (through either
+     package), the stage, and a Go worker. A Rust host marks itself when it
+     first starts a stage. The mark lasts for the life of the process and is
+     not passed on to the programs it runs. It also keeps dtrace from
+     attaching to the process. `Support.HostEnvironmentHidden` reports
+     whether this process's environment is withheld. It is false where SIP
+     is off, because the kernel then shows it anyway. A worker then reads a
+     host's command line and nothing after it
+     (`TestDarwinWorkerCannotReadTheEnvironmentOfAnNtconfineProcess`).
+
+     **The host's command line is hidden only if the host asks.** The kernel
+     reads a process's arguments from the process's own memory each time it
+     is asked, without a copy of its own. `HideCommandLine` (in both Go
+     packages) gives `os.Args` copies of the arguments, then overwrites the
+     originals with zero bytes. `ps` and every other process then see the
+     program name and nothing after it. It is not done automatically,
+     because it clears memory that other code may still hold: any string
+     taken from the arguments before the call, a flag value parsed earlier
+     for one, reads as zero bytes afterwards. A host calls it first thing in
+     `main`, before parsing flags. It writes only to strings that lie in
+     the memory the kernel reads the command line from. It returns false,
+     and changes nothing, when any argument lies elsewhere
+     (`TestWorkerCannotReadAHiddenCommandLine`,
+     `TestHideArgsWritesOnlyTheArgumentArea`). The Rust client has no
+     equivalent, because Rust's standard library reads its arguments from
+     that memory each time it is asked for them.
+
+     **Still readable:**
+     - The host's command line, unless it calls `HideCommandLine`. Even
+       then the arguments show from the moment the process starts until the
+       call, and the program name, the executable's path and the
+       arguments' total length and number stay visible. Credentials are
+       best kept off the command line altogether.
+     - The environment of every program of the user that is neither Apple's
+       nor linked with `ntconfine`. Terminal emulators, editors and language
+       runtimes are such programs, and they hold whatever a shell exported to
+       them. A worker finds them by trying process IDs.
+     - The environment of a Rust host until it first starts a stage.
+
+     Credentials a host passes to such a program in its environment are
+     readable by every worker of the user. This matters most with
      `Policy.ProxySocket`, whose design keeps the credentials in the host
      (section 5).
 

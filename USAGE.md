@@ -169,6 +169,34 @@ Set `Policy.Camera` only on macOS when the confined worker needs to discover
 and open a camera through AVFoundation. The user grants camera access through
 macOS privacy controls.
 
+### Keeping the host's arguments private (`HideCommandLine`)
+
+On macOS, every process of a user can read the command line of every other one,
+and no sandbox profile can stop a confined worker from doing so. Any password,
+token or key given to the host as an argument is therefore readable by its
+workers. On Linux, other users can read it too.
+
+`HideCommandLine` prevents that. It copies the arguments into `os.Args` for the
+program's own use, then overwrites the originals in memory. Afterwards `ps`, and
+every other process, sees only the program name:
+
+```go
+func main() {
+	ntconfine.HideCommandLine() // or confine.HideCommandLine(); before anything reads os.Args
+	flag.Parse()
+	// ...
+}
+```
+
+It is not automatic, because it changes memory that other code may still be
+using. Call it **first thing in `main`, before parsing flags**. Any string taken
+from the arguments before the call reads as zero bytes afterwards, for example a
+flag value that was already parsed. The function returns false, and changes
+nothing, where it cannot be sure which memory holds the arguments. The
+arguments are still visible for the moment between the process starting and
+the call, so credentials are better kept off the command line altogether
+(`SECURITY.md` section 4).
+
 ---
 
 ## 3. Standalone Go Stage Client (`nimbleterminal.dev/ntconfine/pkg/confine`)
@@ -262,9 +290,14 @@ Things to know before relying on them:
   `Helper.Close`, still confined, by leaving its process group. Do not give a worker's
   writable directories or proxy socket to another task without checking none of its
   processes is left. `SECURITY.md` section 1 lists what else is not closed.
-- **On macOS, keep credentials out of the host's environment and arguments.** A worker can
-  read the command line and environment of the process that started it (`SECURITY.md`
-  section 4). Load keys from a file or the keychain after the host starts.
+- **On macOS, keep credentials out of the host's command line, and out of the environment
+  of programs that do not link `ntconfine`.** The kernel gives a worker the command line of
+  every process of its user, and the environment of each one not marked restricted. Every
+  process that links `ntconfine` marks itself as it starts; a Rust host does so when it
+  first starts a stage. `Support.HostEnvironmentHidden` reports whether this process's
+  environment is withheld; it is false where System Integrity Protection is off. A Go host
+  can also hide its own arguments with `HideCommandLine` (section 2,
+  `SECURITY.md` section 4).
 - **A worker cannot make connections, name a socket or listen**, apart from the proxy
   socket. Hand it any other connection as an inherited descriptor in
   `HelperConfig.ExtraFiles`. It also cannot create a datagram socket pair.
@@ -341,6 +374,11 @@ let proc = start_stage_in(stage_bin, &spec, Some(std::path::Path::new(&scratch))
 
 The Rust client has no `Probe`. Where a policy cannot be enforced the stage refuses to start
 the worker: the connection closes at once and `proc.stderr()` says why.
+
+On macOS, `start_stage` marks the host so that workers cannot read its environment, as the
+Go packages do. There is no `HideCommandLine`: Rust's `std::env::args` reads the arguments
+from the memory that would be overwritten each time it is called, so it would return empty
+strings afterwards. Keep credentials off a Rust host's command line.
 
 Inside the Rust worker binary, wrap `fd 3` with `FromRawFd`:
 
