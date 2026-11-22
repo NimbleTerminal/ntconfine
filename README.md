@@ -38,6 +38,7 @@ target binary with its IPC socket on `fd 3`.
 
 - **[Usage & Multi-Language Integration Guide (`USAGE.md`)](./USAGE.md):** Complete integration examples for **Go**, **Rust**, **C++**, and **Python** hosts and workers, plus the `--stage fd:<N>` launch contract.
 - **[Security Policy & Perimeter (`SECURITY.md`)](./SECURITY.md):** Detailed breakdown of the Linux (`landlock+seccomp`) and macOS (`sandbox-exec`) perimeters, threat model, and review checklist for humans and coding agents.
+- **[Changelog (`CHANGELOG.md`)](./CHANGELOG.md):** What each release closes, breaks, adds, and leaves open.
 
 ## Install
 
