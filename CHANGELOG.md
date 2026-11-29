@@ -4,6 +4,10 @@ What changed in each release of `ntconfine`, written for someone deciding whethe
 to upgrade. It is kept by hand: add a line under **Unreleased** with every change a user
 would notice, and when a release is cut, rename that section to the version and date.
 
+Until a freeze is announced, the client APIs and stage protocol may change between
+versions. Record breaking changes under **Unreleased** in **Breaking**, with what
+callers need to change.
+
 Each release lists, in this order and only where there is something to say:
 
 - **Security**: a hole in a released version that this release closes. Read these first.
@@ -47,6 +51,11 @@ Everything since v0.2.0, to be released as v0.3.0.
   are found by number and allowed by user alone, and Landlock does not mediate them: a
   worker could read and overwrite the shared memory of any process of its user. Affects
   every release since v0.1.0.
+- **Linux: a worker cannot use POSIX message queues.** They are found by name and allowed
+  by user alone. Landlock refuses opening one, but not removing one, and it refuses a new
+  one only after the queue has been made: a worker under any policy, the default included,
+  could remove the queues of any process of its user and leave queues of its own behind.
+  Affects every release since v0.1.0.
 - **Linux: a worker holds no capabilities, whoever the host runs as.** The stage kept every
   capability of a host running as root, so its worker could, for one, take any user ID.
   Affects every release since v0.1.0.
@@ -82,14 +91,16 @@ Everything since v0.2.0, to be released as v0.3.0.
 
 - **Linux: a worker that calls `bind` or `listen`, or creates a datagram socket pair, is
   refused**, under every policy except one that grants the GPU.
+- **Linux: a worker that uses System V IPC or a POSIX message queue is refused**, under
+  every policy.
 - **Linux: a worker that calls `setxattrat`, `removexattrat` or `file_setattr` is
   refused**, as its older forms always were. With `Policy.AllowMetadata` the two
   extended-attribute calls work inside `WritePaths`.
 - The test-only environment switch `NTCONFINE_REQUIRE_SANDBOX` is now
   `NT_REQUIRE_SANDBOX`. The old name is not read.
-- **A stage refuses a spec with a field it does not know**, instead of ignoring it. A host
-  newer than its stage now gets an error and no worker, rather than a worker without the
-  newer setting.
+- **The v0.3 stage rejects unknown fields in a `StageSpec`.** Remove unrecognized
+  fields before sending a spec to it. The v0.2 stage ignores unknown fields, so
+  upgrade the stage alongside the client when adopting new policy settings.
 - **Descriptors above the spec descriptor no longer reach the worker.** Pass every
   descriptor the worker needs in `ExtraFiles`, including after `Command`.
 - **Linux: a syscall newer than the filter's table returns `ENOSYS`**, as on a kernel that
@@ -99,9 +110,10 @@ Everything since v0.2.0, to be released as v0.3.0.
 - **Linux: a root host's worker can no longer use root's capabilities**, for example to read
   a file of another user that only root's override of file permissions allowed.
 - **A policy whose `WritePaths` reach the stage binary or the host's executable is
-  refused**: the binary itself, or any directory above it, whatever it is called. So is any
-  policy with write paths when one of those binaries is owned by you and has a second hard
-  link. In the single-binary pattern, keep the binary outside the worker's scratch
+  refused**: the binary itself, or any directory above it, whatever it is called. So is a
+  policy with a write path that holds another hard link to one of those binaries, when the
+  binary is yours; a link anywhere else, such as the one `cargo build` leaves, is not
+  counted. In the single-binary pattern, keep the binary outside the worker's scratch
   directory.
 - **`pkg/confine`: `StartStage` refuses a stage binary** that is not a regular executable
   file, is group- or world-writable, is set-ID, or is owned by someone other than you or
@@ -116,17 +128,21 @@ Everything since v0.2.0, to be released as v0.3.0.
   started. `Support.ProxySocket` reports whether it can be enforced.
 - **`Policy.AllowTruncate`**: leaves `truncate` and `O_TRUNC` to Landlock, so a Linux
   worker can write files the way nearly every program does.
-- **`Policy.GPU`**: GPU computation for a worker, on Apple silicon and on Linux with the
-  NVIDIA driver. It needs `HelperConfig.Dir` (or `confine.StartStageIn` / Rust
-  `start_stage_in`). `Support.GPU` reports support.
+- **`Policy.GPU`**: GPU computation for a worker, on Apple silicon hardware and on Linux
+  with the NVIDIA driver. It needs `HelperConfig.Dir` (or `confine.StartStageIn` / Rust
+  `start_stage_in`). `Support.GPU` reports support; on any other machine, an Intel Mac and
+  a virtual machine on Apple silicon included, it is false and the policy is refused.
 - **`Policy.AllowSignals`**: a Linux worker may signal the processes inside its own
   sandbox. Needs Landlock ABI 6 (Linux 6.12). `Support.Signals` reports support.
 - **`Policy.AllowMetadata`**: a Linux worker may change the mode, times, owner and
   attributes of files under `WritePaths`, and nowhere else. The stage runs the worker in a
   user and mount namespace of its own, which needs an unprivileged user namespace with
   full rights (on Ubuntu 23.10 and later, the AppArmor profile in `packaging/apparmor`).
-  `MetadataAvailable` reports whether it works here. A worker that inherits a file, a
-  directory or a device the host opened does not start: give it paths, pipes or sockets.
+  `MetadataAvailable` reports whether it works here, and asks again after a no. A worker
+  that inherits a file, a directory, a named pipe or a device the host opened does not
+  start: give it paths, unnamed pipes or sockets. A rename or a hard link from one
+  `WritePaths` entry to another fails under it, as between two filesystems; list their
+  common parent if the worker moves files between them.
 - **`Policy.Camera`**: camera access for a macOS worker. Not in the Rust client.
 - **`HelperConfig.Dir` and `confine.StartStageIn`**: set the worker's working directory.
 - **`ErrCgoStage`**: returned when the Linux stage is linked with cgo, in place of a bare

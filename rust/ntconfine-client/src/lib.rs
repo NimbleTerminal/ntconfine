@@ -59,15 +59,18 @@ pub struct Policy {
     /// user namespace with full rights inside it; where the system withholds
     /// that (Ubuntu without the AppArmor profile, most containers) the
     /// stage refuses to start the worker. It also refuses a worker that
-    /// inherits a file or directory the host opened, which those mounts do
-    /// not cover; pass paths, pipes or sockets. Matches the Go
-    /// `Policy.AllowMetadata`.
+    /// inherits a file, a directory or a named pipe the host opened, which
+    /// those mounts do not cover; pass paths, unnamed pipes or sockets. Each
+    /// write path is a mount of its own there, so a rename or a hard link
+    /// from one write path to another fails as between filesystems. Matches
+    /// the Go `Policy.AllowMetadata`.
     pub allow_metadata: bool,
-    /// Lets the worker use the machine's GPU for computation (Apple silicon,
-    /// or the NVIDIA driver on Linux). It exposes the GPU driver to the
-    /// worker; see `SECURITY.md` section 6. A policy that sets it must be
-    /// started with a working directory the worker may read, through
-    /// [`start_stage_in`]. Matches the Go `Policy.GPU`.
+    /// Lets the worker use the machine's GPU for computation (Apple silicon
+    /// hardware, or the NVIDIA driver on Linux; elsewhere the stage refuses
+    /// the policy). It exposes the GPU driver to the worker; see
+    /// `SECURITY.md` section 6. A policy that sets it must be started with a
+    /// working directory the worker may read, through [`start_stage_in`].
+    /// Matches the Go `Policy.GPU`.
     pub gpu: bool,
 }
 
@@ -191,10 +194,18 @@ fn verify_binary(path: &Path) -> io::Result<std::path::PathBuf> {
 /// A file counts as changeable when it, or any directory above it, is a
 /// `write_paths` entry. Files are compared by device and inode, not by name,
 /// so a symbolic link, a bind mount, a macOS firmlink or a name in another
-/// case does not hide a match. A file of this user's with more than one hard
-/// link could be changed through another link anywhere, so it is refused
-/// while any write path exists. A write path that does not exist yet is
-/// ignored.
+/// case does not hide a match. On Linux a filesystem can be mounted in more
+/// than one place, whole or in part, and a file in it then has a path under
+/// each: every such path is checked, from the mount table. A write path that
+/// does not exist yet is ignored.
+///
+/// A file with more than one hard link can also be changed through another
+/// of its links. For a file of this user's that has one, every write path on
+/// the file's filesystem is searched for it, which reads each directory
+/// under that path, and a directory that cannot be read is an error. A link
+/// outside every write path is no risk: a worker cannot write there, and
+/// cannot link a file from outside its write paths into them. Cargo leaves
+/// such a link (`target/debug/<name>` and its copy under `deps`).
 fn check_outside_write_paths(
     write_paths: &[String],
     files: &[std::path::PathBuf],
@@ -215,30 +226,327 @@ fn check_outside_write_paths(
     if entries.is_empty() {
         return Ok(());
     }
+    let examine = |what: &str, path: &Path, e: io::Error| {
+        io::Error::new(
+            e.kind(),
+            format!("ntconfine: {what} {}: {e}", path.display()),
+        )
+    };
     let euid = unsafe { geteuid() };
+    // The files that have another hard link somewhere, by device and inode.
+    let mut linked = Vec::new();
     for file in files {
-        let resolved = std::fs::canonicalize(file)?;
-        let meta = std::fs::metadata(&resolved)?;
-        if meta.nlink() > 1 && meta.uid() == euid {
-            return Err(invalid_input(format!(
-                "ntconfine: {} runs outside the sandbox and has more than one hard link, so a worker may be able to change it through another; give it a single link",
-                resolved.display()
-            )));
+        let resolved = std::fs::canonicalize(file).map_err(|e| examine("resolve", file, e))?;
+        let meta = std::fs::metadata(&resolved).map_err(|e| examine("examine", &resolved, e))?;
+        // The file's own path, and any other the mount table gives it.
+        let mut names = vec![resolved.clone()];
+        names.extend(mounted_again_at(&resolved, meta.dev(), meta.ino())?);
+        for name in &names {
+            for dir in name.ancestors() {
+                let meta = std::fs::metadata(dir).map_err(|e| examine("examine", dir, e))?;
+                if let Some((w, _, _)) = entries
+                    .iter()
+                    .find(|(_, dev, ino)| *dev == meta.dev() && *ino == meta.ino())
+                {
+                    let also = if *name == resolved {
+                        String::new()
+                    } else {
+                        format!(" and is also mounted at {}", name.display())
+                    };
+                    return Err(invalid_input(format!(
+                        "ntconfine: write_paths entry {w} would let the worker change {}, which runs outside the sandbox{also}",
+                        resolved.display()
+                    )));
+                }
+            }
         }
-        for dir in resolved.ancestors() {
-            let meta = std::fs::metadata(dir)?;
-            if let Some((w, _, _)) = entries
-                .iter()
-                .find(|(_, dev, ino)| *dev == meta.dev() && *ino == meta.ino())
-            {
-                return Err(invalid_input(format!(
-                    "ntconfine: write_paths entry {w} would let the worker change {}, which runs outside the sandbox",
-                    resolved.display()
-                )));
+        if meta.nlink() > 1 && meta.uid() == euid {
+            linked.push((resolved, meta.dev(), meta.ino()));
+        }
+    }
+    if linked.is_empty() {
+        return Ok(());
+    }
+    let targets: Vec<(u64, u64)> = linked.iter().map(|(_, dev, ino)| (*dev, *ino)).collect();
+    for (w, _, _) in &entries {
+        // The entry, and the mounts below it: the search does not enter a
+        // directory of another filesystem, and a mount of the file's own may
+        // lie beyond one.
+        let mut roots = vec![std::path::PathBuf::from(w)];
+        if let Ok(resolved) = std::fs::canonicalize(w) {
+            roots.extend(mount_points_under(&resolved)?);
+        }
+        for root in &roots {
+            match hard_link_under(root, &targets) {
+                Ok(None) => {}
+                Ok(Some((link, which))) => {
+                    return Err(invalid_input(format!(
+                        "ntconfine: write_paths entry {w} would let the worker change {}, which runs outside the sandbox, through its hard link {}",
+                        linked[which].0.display(),
+                        link.display()
+                    )))
+                }
+                Err(e) => {
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!(
+                            "ntconfine: {} runs outside the sandbox and has more than one hard link, and write_paths entry {w} could not be searched for another: {e}",
+                            linked[0].0.display()
+                        ),
+                    ))
+                }
             }
         }
     }
     Ok(())
+}
+
+/// One line of `/proc/self/mountinfo`: a filesystem, the directory of it
+/// that is mounted, and where. A filesystem can be mounted more than once,
+/// whole or in part (a bind mount, a volume and a subpath of it in a
+/// container), and a file in it then has a path under each.
+#[cfg(target_os = "linux")]
+struct Mount {
+    dev: Vec<u8>,
+    root: Vec<u8>,
+    point: Vec<u8>,
+}
+
+/// Reads the mounts this process sees.
+#[cfg(target_os = "linux")]
+fn mount_table() -> io::Result<Vec<Mount>> {
+    let data = std::fs::read("/proc/self/mountinfo")
+        .map_err(|e| io::Error::new(e.kind(), format!("ntconfine: read the mount table: {e}")))?;
+    Ok(parse_mounts(&data))
+}
+
+/// Reads the table as the kernel writes it: the third field of a line is the
+/// filesystem's device, the fourth the mounted directory within it, the
+/// fifth the mount point.
+#[cfg(target_os = "linux")]
+fn parse_mounts(table: &[u8]) -> Vec<Mount> {
+    table
+        .split(|c| *c == b'\n')
+        .filter_map(|line| {
+            let mut fields = line
+                .split(|c| c.is_ascii_whitespace())
+                .filter(|f| !f.is_empty());
+            let dev = fields.nth(2)?;
+            let root = fields.next()?;
+            let point = fields.next()?;
+            Some(Mount {
+                dev: dev.to_vec(),
+                root: unescape_mount(root),
+                point: unescape_mount(point),
+            })
+        })
+        .collect()
+}
+
+/// Undoes the octal escapes the kernel writes for a space, a tab, a newline
+/// and a backslash in a path.
+#[cfg(target_os = "linux")]
+fn unescape_mount(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == b'\\' && i + 4 <= s.len() {
+            let d = &s[i + 1..i + 4];
+            if d.iter().all(|c| (b'0'..=b'7').contains(c)) {
+                let v = u32::from(d[0] - b'0') * 64
+                    + u32::from(d[1] - b'0') * 8
+                    + u32::from(d[2] - b'0');
+                if let Ok(byte) = u8::try_from(v) {
+                    out.push(byte);
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        out.push(s[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Whether `path` is `dir` or under it; if so, what follows `dir`.
+#[cfg(target_os = "linux")]
+fn below<'a>(dir: &[u8], path: &'a [u8]) -> Option<&'a [u8]> {
+    if dir == b"/" {
+        return path.starts_with(b"/").then_some(path);
+    }
+    if path.starts_with(dir) && (path.len() == dir.len() || path[dir.len()] == b'/') {
+        return Some(&path[dir.len()..]);
+    }
+    None
+}
+
+/// Puts `rest`, as `below` returns it, after `dir`.
+#[cfg(target_os = "linux")]
+fn join_mount(dir: &[u8], rest: &[u8]) -> Vec<u8> {
+    match (dir == b"/", rest.is_empty()) {
+        (true, true) => b"/".to_vec(),
+        (true, false) => rest.to_vec(),
+        _ => [dir, rest].concat(),
+    }
+}
+
+/// The other paths at which the mount table shows the file at `path`, which
+/// must have no symbolic link in it: one for each further mount of its
+/// filesystem that includes it.
+#[cfg(target_os = "linux")]
+fn other_names(mounts: &[Mount], path: &[u8]) -> Vec<Vec<u8>> {
+    // The mount that holds path is the one with the longest mount point
+    // above it and, of two at one point, the later, which covers the other.
+    let mut holds: Option<(&Mount, &[u8])> = None;
+    for m in mounts {
+        if let Some(rest) = below(&m.point, path) {
+            let longer = match holds {
+                None => true,
+                Some((h, _)) => m.point.len() >= h.point.len(),
+            };
+            if longer {
+                holds = Some((m, rest));
+            }
+        }
+    }
+    let Some((holds, rest)) = holds else {
+        return Vec::new();
+    };
+    let in_filesystem = join_mount(&holds.root, rest);
+    mounts
+        .iter()
+        .filter(|m| m.dev == holds.dev)
+        .filter_map(|m| below(&m.root, &in_filesystem).map(|r| join_mount(&m.point, r)))
+        .filter(|name| name != path)
+        .collect()
+}
+
+/// The other paths at which the file at `resolved`, a path without symbolic
+/// links, can be reached through another mount of its filesystem. Each is
+/// checked to be that file: a name the mount table gives can be covered by
+/// another mount.
+#[cfg(target_os = "linux")]
+fn mounted_again_at(resolved: &Path, dev: u64, ino: u64) -> io::Result<Vec<std::path::PathBuf>> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let mounts = mount_table()?;
+    Ok(other_names(&mounts, resolved.as_os_str().as_bytes())
+        .into_iter()
+        .map(|name| std::path::PathBuf::from(std::ffi::OsString::from_vec(name)))
+        .filter(|name| {
+            std::fs::metadata(name)
+                .map(|m| m.dev() == dev && m.ino() == ino)
+                .unwrap_or(false)
+        })
+        .collect())
+}
+
+/// None: only Linux mounts a filesystem, or part of one, in more than one
+/// place.
+#[cfg(not(target_os = "linux"))]
+fn mounted_again_at(_: &Path, _: u64, _: u64) -> io::Result<Vec<std::path::PathBuf>> {
+    Ok(Vec::new())
+}
+
+/// The mount points below `dir`, a path without symbolic links.
+#[cfg(target_os = "linux")]
+fn mount_points_under(dir: &Path) -> io::Result<Vec<std::path::PathBuf>> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let dir = dir.as_os_str().as_bytes();
+    Ok(mount_table()?
+        .into_iter()
+        .filter(|m| m.point != dir && below(dir, &m.point).is_some())
+        .map(|m| std::path::PathBuf::from(std::ffi::OsString::from_vec(m.point)))
+        .collect())
+}
+
+/// None, for the same reason.
+#[cfg(not(target_os = "linux"))]
+fn mount_points_under(_: &Path) -> io::Result<Vec<std::path::PathBuf>> {
+    Ok(Vec::new())
+}
+
+/// The file this program's next start will come from, as Go's
+/// `os.Executable` gives it.
+fn host_executable() -> io::Result<std::path::PathBuf> {
+    let exe = std::env::current_exe().map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("ntconfine: find this program's executable: {e}"),
+        )
+    })?;
+    Ok(without_deleted_mark(exe))
+}
+
+/// Removes the " (deleted)" that Linux appends to the name of a running
+/// program whose file was replaced or removed, as a package upgrade does.
+/// The standard library passes the mark on; Go's `os.Executable` removes it.
+/// The name without it is where the program will next be started from.
+fn without_deleted_mark(exe: std::path::PathBuf) -> std::path::PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        if let Some(name) = exe.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
+            return std::ffi::OsString::from_vec(name.to_vec()).into();
+        }
+    }
+    exe
+}
+
+/// Looks under `root` for a hard link to any of `targets`, each a device and
+/// an inode. Returns the link's path and the index of its target. A link is
+/// on its file's own filesystem, so a directory on another is not entered. A
+/// directory that cannot be read is an error, since it cannot be shown to
+/// hold no link; a name that goes away while it is examined is not.
+fn hard_link_under(
+    root: &Path,
+    targets: &[(u64, u64)],
+) -> io::Result<Option<(std::path::PathBuf, usize)>> {
+    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    let named =
+        |path: &Path, e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+    let root = match std::fs::canonicalize(root) {
+        Ok(root) => root,
+        Err(e) if gone(&e) => return Ok(None),
+        Err(e) => return Err(named(root, e)),
+    };
+    let mut pending = vec![root];
+    while let Some(path) = pending.pop() {
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if gone(&e) => continue,
+            Err(e) => return Err(named(&path, e)),
+        };
+        if meta.is_file() {
+            let found = targets
+                .iter()
+                .position(|(dev, ino)| *dev == meta.dev() && *ino == meta.ino());
+            if let Some(which) = found {
+                return Ok(Some((path, which)));
+            }
+            continue;
+        }
+        if !meta.is_dir() || !targets.iter().any(|(dev, _)| *dev == meta.dev()) {
+            continue;
+        }
+        let entries = match std::fs::read_dir(&path) {
+            Ok(entries) => entries,
+            Err(e) if gone(&e) => continue,
+            Err(e) => return Err(named(&path, e)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| named(&path, e))?;
+            // Only a regular file can be the link, and only a directory can
+            // hold one; the entry's type is known without examining it.
+            match entry.file_type() {
+                Ok(kind) if kind.is_file() || kind.is_dir() => pending.push(entry.path()),
+                Ok(_) => {}
+                Err(e) if gone(&e) => {}
+                Err(e) => return Err(named(&entry.path(), e)),
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Makes untrusted process output safe to print on a terminal, matching the Go
@@ -613,7 +921,7 @@ pub fn start_stage_in(
     spec.validate()?;
     check_outside_write_paths(
         &spec.policy.write_paths,
-        &[stage_path.clone(), std::env::current_exe()?],
+        &[stage_path.clone(), host_executable()?],
     )?;
     hide_environment();
     match dir {
@@ -894,8 +1202,7 @@ mod tests {
     use super::*;
 
     /// A write path covers a file when it is the file, or a directory above
-    /// it, however it is named; a file of this user's with a second hard link
-    /// is refused, since the other link could be anywhere.
+    /// it, however it is named.
     #[test]
     fn check_outside_write_paths_compares_files() {
         let base = std::env::temp_dir().join(format!("ntc-writable-{}", std::process::id()));
@@ -942,12 +1249,168 @@ mod tests {
                 }
             }
         }
-        std::fs::hard_link(&bin, base.join("other").join("hard")).unwrap();
-        let msg = check_outside_write_paths(&[s(&base.join("other"))], &files)
-            .expect_err("second hard link")
+        // A file that is not there cannot be examined; the error says which.
+        let msg = check_outside_write_paths(&[s(&base)], &[base.join("absent")])
+            .expect_err("a file that does not exist")
             .to_string();
-        assert!(msg.contains("more than one hard link"), "{msg}");
+        assert!(
+            msg.contains("ntconfine: resolve") && msg.contains("absent"),
+            "{msg}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A file is reachable at every place its filesystem is mounted, whole
+    /// or in part, so a write path covering any of them covers the file. The
+    /// table is as the kernel writes it: a volume mounted whole at `/data`,
+    /// one of its directories again at `/opt/app`, one of its files at
+    /// `/run/host`, a name with a space, and a mount that covers another.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn other_names_follow_the_mount_table() {
+        let table = b"22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw
+30 22 8:2 / /data rw,relatime shared:2 - ext4 /dev/sdb1 rw
+31 22 8:2 /app/bin /opt/app rw,relatime shared:2 - ext4 /dev/sdb1 rw
+32 22 8:2 /app/bin/host /run/host rw,relatime shared:2 - ext4 /dev/sdb1 rw
+33 22 8:2 /my\\040files /mnt/my\\040files rw,relatime shared:2 - ext4 /dev/sdb1 rw
+34 22 8:3 / /covered rw,relatime - ext4 /dev/sdc1 rw
+35 22 8:4 /sub /covered rw,relatime - ext4 /dev/sdd1 rw
+36 22 8:4 / /whole rw,relatime - ext4 /dev/sdd1 rw
+";
+        let mounts = parse_mounts(table);
+        for (name, path, want) in [
+            (
+                "a directory of the volume mounted again",
+                "/opt/app/host",
+                vec!["/data/app/bin/host", "/run/host"],
+            ),
+            (
+                "the same file from the whole volume",
+                "/data/app/bin/host",
+                vec!["/opt/app/host", "/run/host"],
+            ),
+            (
+                "a file mounted alone",
+                "/run/host",
+                vec!["/data/app/bin/host", "/opt/app/host"],
+            ),
+            (
+                "a file of the volume that is mounted once",
+                "/data/other/file",
+                vec![],
+            ),
+            (
+                "a name that only begins like the mounted directory",
+                "/data/app/binary",
+                vec![],
+            ),
+            ("a file on the root filesystem", "/usr/bin/host", vec![]),
+            (
+                "a name with a space",
+                "/mnt/my files/x",
+                vec!["/data/my files/x"],
+            ),
+            (
+                "under a mount that covers another, the later one counts",
+                "/covered/x",
+                vec!["/whole/sub/x"],
+            ),
+        ] {
+            let mut got: Vec<String> = other_names(&mounts, path.as_bytes())
+                .into_iter()
+                .map(|n| String::from_utf8(n).unwrap())
+                .collect();
+            got.sort();
+            assert_eq!(got, want, "{name}");
+        }
+    }
+
+    /// Linux marks the name of a running program that was replaced on disk,
+    /// as a package upgrade does. The name without the mark is where the
+    /// program's next start comes from, so that is the file to check.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_replaced_executable_keeps_its_name() {
+        use std::path::PathBuf;
+        for (given, want) in [
+            ("/opt/app/bin/host (deleted)", "/opt/app/bin/host"),
+            ("/opt/app/bin/host", "/opt/app/bin/host"),
+            ("/opt/app (deleted)/host", "/opt/app (deleted)/host"),
+        ] {
+            assert_eq!(
+                without_deleted_mark(PathBuf::from(given)),
+                PathBuf::from(want)
+            );
+        }
+    }
+
+    /// A file with a second hard link can be changed through that link, so a
+    /// write path that holds one covers the file. A link anywhere else
+    /// changes nothing: cargo itself links `target/debug/<name>` to its copy
+    /// under `deps`, and a worker cannot make a link of its own.
+    #[test]
+    fn check_outside_write_paths_finds_hard_links() {
+        let base = std::env::temp_dir().join(format!("ntc-hardlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for d in ["bin", "other", "elsewhere"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        let base = std::fs::canonicalize(&base).unwrap();
+        let bin = base.join("bin").join("stage");
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        let outside = base.join("elsewhere").join("hard");
+        std::fs::hard_link(&bin, &outside).unwrap();
+        let s = |p: &std::path::Path| p.to_str().unwrap().to_string();
+        let other = base.join("other");
+        let files = [bin.clone()];
+
+        let got = check_outside_write_paths(&[s(&other)], &files);
+        assert!(got.is_ok(), "a link outside every write path: {got:?}");
         assert!(check_outside_write_paths(&[], &files).is_ok());
+        let msg = check_outside_write_paths(&[s(&base.join("elsewhere"))], &files)
+            .expect_err("a write path holding the link")
+            .to_string();
+        assert!(
+            msg.contains(&format!("through its hard link {}", outside.display())),
+            "{msg}"
+        );
+
+        // Several files are checked in one pass; the error names the linked one.
+        let single = base.join("bin").join("single");
+        std::fs::write(&single, b"#!/bin/sh\n").unwrap();
+        let msg = check_outside_write_paths(&[s(&base.join("elsewhere"))], &[single, bin.clone()])
+            .expect_err("the second of two files")
+            .to_string();
+        assert!(
+            msg.contains(&format!("change {}, which", bin.display())),
+            "{msg}"
+        );
+
+        // A link deep under a write path, the path named through a symbolic link.
+        let deep = other.join("a").join("b");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::hard_link(&bin, deep.join("hard")).unwrap();
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&other, &alias).unwrap();
+        for write in [s(&other), s(&alias)] {
+            let msg = check_outside_write_paths(std::slice::from_ref(&write), &files)
+                .expect_err("a link deep inside")
+                .to_string();
+            assert!(
+                msg.contains(&format!("entry {write} would let")) && msg.contains("a/b/hard"),
+                "{msg}"
+            );
+        }
+
+        // A directory that cannot be read may hold a link: refused, not passed.
+        if unsafe { geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&deep, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let got = check_outside_write_paths(&[s(&other)], &files);
+            std::fs::set_permissions(&deep, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let msg = got.expect_err("an unreadable directory").to_string();
+            assert!(msg.contains(&s(&deep)), "{msg}");
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 

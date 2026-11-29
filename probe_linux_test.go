@@ -83,6 +83,8 @@ func TestSyscallTableMatchesGoSyscallPackage(t *testing.T) {
 		"shmget": syscall.SYS_SHMGET, "shmat": syscall.SYS_SHMAT, "shmctl": syscall.SYS_SHMCTL, "shmdt": syscall.SYS_SHMDT,
 		"semget": syscall.SYS_SEMGET, "semop": syscall.SYS_SEMOP, "semtimedop": syscall.SYS_SEMTIMEDOP, "semctl": syscall.SYS_SEMCTL,
 		"msgget": syscall.SYS_MSGGET, "msgsnd": syscall.SYS_MSGSND, "msgrcv": syscall.SYS_MSGRCV, "msgctl": syscall.SYS_MSGCTL,
+		"mq_open": syscall.SYS_MQ_OPEN, "mq_unlink": syscall.SYS_MQ_UNLINK, "mq_timedsend": syscall.SYS_MQ_TIMEDSEND,
+		"mq_timedreceive": syscall.SYS_MQ_TIMEDRECEIVE, "mq_notify": syscall.SYS_MQ_NOTIFY, "mq_getsetattr": syscall.SYS_MQ_GETSETATTR,
 	} {
 		if got := nr(name); got != want {
 			t.Errorf("syscallTable[%s][%q] = %d, want %d", runtime.GOARCH, name, got, want)

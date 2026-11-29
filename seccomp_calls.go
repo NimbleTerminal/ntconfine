@@ -46,6 +46,13 @@ var deniedGroups = []deniedGroup{
 		"semget", "semop", "semtimedop", "semctl",
 		"msgget", "msgsnd", "msgrcv", "msgctl",
 	}},
+	// POSIX message queues are found by name and allowed by user and mode
+	// alone. Landlock refuses opening one, but only after a new one has been
+	// made, and it does not mediate removing one: a worker could otherwise
+	// remove the queues of every process of its user and leave its own.
+	{"POSIX message queues, shared by every process of the same user", []string{
+		"mq_open", "mq_unlink", "mq_timedsend", "mq_timedreceive", "mq_notify", "mq_getsetattr",
+	}},
 	{"Kernel attack surface and keyrings", []string{
 		"init_module", "finit_module", "bpf",
 		"io_uring_setup", "io_uring_enter", "io_uring_register", // route around socket filter and Landlock
@@ -96,7 +103,9 @@ var syscallTable = map[string]map[string]uintptr{
 		"pivot_root": 155, "chroot": 161, "mount": 165, "umount2": 166,
 		"init_module": 175, "setxattr": 188, "lsetxattr": 189, "fsetxattr": 190,
 		"removexattr": 197, "lremovexattr": 198, "fremovexattr": 199,
-		"tkill": 200, "semtimedop": 220, "tgkill": 234, "utimes": 235, "kexec_load": 246,
+		"tkill": 200, "semtimedop": 220, "tgkill": 234, "utimes": 235,
+		"mq_open": 240, "mq_unlink": 241, "mq_timedsend": 242, "mq_timedreceive": 243,
+		"mq_notify": 244, "mq_getsetattr": 245, "kexec_load": 246,
 		"add_key": 248, "request_key": 249, "keyctl": 250, "openat": 257,
 		"fchownat": 260, "futimesat": 261, "fchmodat": 268, "unshare": 272,
 		"utimensat": 280, "rt_tgsigqueueinfo": 297, "perf_event_open": 298, "prlimit64": 302,
@@ -120,6 +129,8 @@ var syscallTable = map[string]map[string]uintptr{
 		"init_module": 105, "ptrace": 117, "kill": 129, "tkill": 130,
 		"tgkill": 131, "rt_sigqueueinfo": 138, "socket": 198, "socketpair": 199, "bind": 200,
 		"listen": 201, "connect": 203, "add_key": 217,
+		"mq_open": 180, "mq_unlink": 181, "mq_timedsend": 182, "mq_timedreceive": 183,
+		"mq_notify": 184, "mq_getsetattr": 185,
 		"msgget": 186, "msgctl": 187, "msgrcv": 188, "msgsnd": 189,
 		"semget": 190, "semctl": 191, "semtimedop": 192, "semop": 193,
 		"shmget": 194, "shmctl": 195, "shmat": 196, "shmdt": 197,

@@ -68,9 +68,31 @@ func startOutside(t *testing.T, exe string) int {
 	return cmd.Process.Pid
 }
 
+// openQueue opens the named POSIX message queue, as mq_open(3) does for the
+// name with a slash in front, and closes it again.
+func openQueue(name string, flags int) syscall.Errno {
+	p, err := syscall.BytePtrFromString(name)
+	if err != nil {
+		return syscall.EINVAL
+	}
+	fd, _, e := syscall.Syscall6(syscall.SYS_MQ_OPEN, uintptr(unsafe.Pointer(p)), uintptr(flags), 0o600, 0, 0, 0)
+	if e == 0 {
+		_ = syscall.Close(int(fd))
+	}
+	return e
+}
+
+// removeQueue removes the named POSIX message queue.
+func removeQueue(name string) {
+	if p, err := syscall.BytePtrFromString(name); err == nil {
+		_, _, _ = syscall.Syscall(syscall.SYS_MQ_UNLINK, uintptr(unsafe.Pointer(p)), 0, 0)
+	}
+}
+
 // sameUserWorker runs inside the confined worker. args[0] is the PID of an
-// unconfined process of the same user. Each line is "name=errno", where
-// "ok" means the call succeeded.
+// unconfined process of the same user and args[1] the name of a POSIX
+// message queue of the host's. Each line is "name=errno", where "ok" means
+// the call succeeded.
 func sameUserWorker(args []string) {
 	conn := WorkerConn()
 	defer func() { _ = conn.Close() }()
@@ -104,6 +126,15 @@ func sameUserWorker(args []string) {
 	// System V shared memory is reachable by every process of the user.
 	_, _, e = syscall.Syscall(syscall.SYS_SHMGET, 0 /* IPC_PRIVATE */, 4096, 0o1000|0o600)
 	report("shmget", e)
+
+	// POSIX message queues are found by name and allowed by user and mode
+	// alone: removing the host's queue, and making one of its own.
+	hostQueue, _ := syscall.BytePtrFromString(args[1])
+	_, _, e = syscall.Syscall(syscall.SYS_MQ_UNLINK, uintptr(unsafe.Pointer(hostQueue)), 0, 0)
+	report("mq_unlink", e)
+	ownQueue, _ := syscall.BytePtrFromString(args[1] + "-worker")
+	_, _, e = syscall.Syscall6(syscall.SYS_MQ_OPEN, uintptr(unsafe.Pointer(ownQueue)), uintptr(syscall.O_CREAT|syscall.O_RDWR), 0o600, 0, 0, 0)
+	report("mq_open", e)
 
 	// A process made with CLONE_PARENT would be the host's child.
 	exe, _ := os.Executable()
@@ -166,8 +197,22 @@ func TestWorkerCannotReachOtherProcessesOfItsUser(t *testing.T) {
 		t.Fatal(e)
 	}
 
+	// A message queue of the host's. A kernel built without them says so,
+	// and then only the worker's own calls are checked.
+	queue := fmt.Sprintf("ntconfine-test-%d", os.Getpid())
+	haveQueues := false
+	switch e := openQueue(queue, syscall.O_CREAT|syscall.O_EXCL|syscall.O_RDWR); e {
+	case 0:
+		haveQueues = true
+		t.Cleanup(func() { removeQueue(queue); removeQueue(queue + "-worker") })
+	case syscall.ENOSYS:
+		t.Log("this kernel has no POSIX message queues")
+	default:
+		t.Fatalf("mq_open: %v", e)
+	}
+
 	h, err := StartHelper(HelperConfig{Policy: DefaultPolicy(exe), WorkerPath: exe, StagePath: exe,
-		WorkerArgs: []string{sameUserMarker, strconv.Itoa(outside)}})
+		WorkerArgs: []string{sameUserMarker, strconv.Itoa(outside), queue}})
 	if err != nil {
 		t.Fatalf("StartHelper: %v", err)
 	}
@@ -198,7 +243,7 @@ func TestWorkerCannotReachOtherProcessesOfItsUser(t *testing.T) {
 	for name, want := range map[string]string{
 		"prlimit_outside": refused, "prlimit_outside_read": refused,
 		"prlimit_self_pid0": "ok", "prlimit_self_pid": "ok", "setrlimit_self": "ok",
-		"shmget": refused, "clone_parent": refused,
+		"shmget": refused, "mq_unlink": refused, "mq_open": refused, "clone_parent": refused,
 		"fsetown": owner, "fsetown_ex": owner, "fiosetown": owner,
 	} {
 		if got[name] != want {
@@ -211,6 +256,14 @@ func TestWorkerCannotReachOtherProcessesOfItsUser(t *testing.T) {
 	}
 	if after != before {
 		t.Errorf("the worker changed an outside process's RLIMIT_NOFILE from %v to %v", before, after)
+	}
+	if haveQueues {
+		if e := openQueue(queue, syscall.O_RDONLY); e != 0 {
+			t.Errorf("the worker removed the host's message queue: opening it now gives %v", e)
+		}
+		if e := openQueue(queue+"-worker", syscall.O_RDONLY); e != syscall.ENOENT {
+			t.Errorf("the worker made a message queue: opening it gives %v, want %v", e, syscall.ENOENT)
+		}
 	}
 	if want := "0000000000000000/0000000000000000/0000000000000000 ambient_sys_admin=0 capget=errno 0"; got["caps"] != want {
 		t.Errorf("worker capabilities (effective/permitted/inheritable) = %q, want %q (host euid %d)", got["caps"], want, os.Geteuid())

@@ -33,8 +33,7 @@ func writableFixture(t *testing.T) (dir, bin string) {
 }
 
 // A write path covers a file when it is the file, or a directory above it,
-// however it is named; and a file of this user's with a second hard link is
-// refused, since the other link could be anywhere.
+// however it is named.
 func TestCheckOutsideWritePaths(t *testing.T) {
 	dir, bin := writableFixture(t)
 	link := filepath.Join(dir, "other", "to-bin")
@@ -89,15 +88,72 @@ func TestCheckOutsideWritePaths(t *testing.T) {
 		t.Error("a file that does not exist was accepted; it cannot be examined, so it must be an error")
 	}
 
-	hard := filepath.Join(dir, "other", "hard")
-	if err := os.Link(bin, hard); err != nil {
+}
+
+// A file with a second hard link can be changed through that link, so a
+// write path that holds one covers the file. A link anywhere else changes
+// nothing: build tools make them (cargo links target/debug/<name> to its
+// copy in deps), and a worker cannot make one itself.
+func TestCheckOutsideWritePathsFindsHardLinks(t *testing.T) {
+	dir, bin := writableFixture(t)
+	other := filepath.Join(dir, "other")
+	if err := os.Mkdir(filepath.Join(dir, "elsewhere"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(bin, filepath.Join(dir, "elsewhere", "hard")); err != nil {
 		t.Skipf("no hard links here: %v", err)
 	}
-	if err := (Policy{WritePaths: []string{filepath.Join(dir, "other")}}).CheckOutsideWritePaths(bin); err == nil || !strings.Contains(err.Error(), "more than one hard link") {
-		t.Errorf("a file with a second hard link under a write path: %v, want it refused", err)
+	check := func(write ...string) error {
+		return Policy{WritePaths: write}.CheckOutsideWritePaths(bin)
 	}
-	if err := (Policy{}).CheckOutsideWritePaths(bin); err != nil {
-		t.Errorf("a file with a second hard link and no write paths: %v, want no error", err)
+	if err := check(other); err != nil {
+		t.Errorf("a second hard link outside every write path: %v, want no error", err)
+	}
+	if err := check(); err != nil {
+		t.Errorf("a second hard link and no write paths: %v, want no error", err)
+	}
+	if err := check(filepath.Join(dir, "elsewhere")); err == nil || !strings.Contains(err.Error(), "through its hard link "+filepath.Join(dir, "elsewhere", "hard")) {
+		t.Errorf("a write path holding the second hard link: %v, want an error naming the link", err)
+	}
+
+	// Several files are checked in one pass; the error names the linked one.
+	single := filepath.Join(dir, "bin", "single")
+	if err := os.WriteFile(single, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := Policy{WritePaths: []string{filepath.Join(dir, "elsewhere")}}.CheckOutsideWritePaths(single, bin)
+	if err == nil || !strings.Contains(err.Error(), "change "+bin+", which") {
+		t.Errorf("the second of two files has a hard link under a write path: %v, want an error naming %s", err, bin)
+	}
+
+	// A link deep under a write path, the path named through a symbolic link.
+	deep := filepath.Join(other, "a", "b")
+	if err := os.MkdirAll(deep, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(bin, filepath.Join(deep, "hard")); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(dir, "alias")
+	if err := os.Symlink(other, alias); err != nil {
+		t.Fatal(err)
+	}
+	for _, write := range []string{other, alias} {
+		err := check(write)
+		if err == nil || !strings.Contains(err.Error(), "entry "+write+" would let") || !strings.Contains(err.Error(), filepath.Join("a", "b", "hard")) {
+			t.Errorf("write path %s with a hard link deep inside: %v, want an error naming the entry and the link", write, err)
+		}
+	}
+
+	// A directory that cannot be read may hold a link: refused, not passed.
+	if os.Geteuid() != 0 {
+		if err := os.Chmod(deep, 0); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(deep, 0o700) }()
+		if err := check(other); err == nil || !strings.Contains(err.Error(), deep) {
+			t.Errorf("a write path with an unreadable directory: %v, want an error naming it", err)
+		}
 	}
 }
 

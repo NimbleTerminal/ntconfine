@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"nimbleterminal.dev/ntconfine/pkg/confine"
 )
@@ -222,4 +223,85 @@ func TestDarwinProxySocketInsideAWritablePathBySymlinkIsRefused(t *testing.T) {
 		}
 		_ = proc.Close()
 	}
+}
+
+// Finding a writable path's real path must not wait on it. Opening a named
+// pipe to read waits for someone to write to it, so a writable path that is
+// one, as a host might give a worker to write its log to, once kept a worker
+// from ever starting. Nor may the check become the pipe's reader, even for a
+// moment: a writer would take that for someone listening.
+func TestDarwinWritablePathThatIsANamedPipeDoesNotBlock(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(dir, "log.fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pol := Policy{WritePaths: []string{fifo}, ProxySocket: filepath.Join(dir, "elsewhere", "proxy.sock")}
+	done := make(chan error, 1)
+	go func() { done <- proxySocketOutsideWritePaths(pol) }()
+	// A writer that does not wait finds no reader on the pipe, unless the
+	// check has opened it.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		w, err := syscall.Open(fifo, syscall.O_WRONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+		if err == nil {
+			_ = syscall.Close(w) // which also lets a waiting reader go
+			t.Fatal("the check opened the named pipe to read")
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("a socket beside the named pipe was refused: %v", err)
+			}
+			return
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the check is still waiting on the named pipe")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// A writable path that is the proxy socket itself is refused however it is
+// spelled. A socket cannot be opened to ask for its real path, so its
+// directory is asked instead; the data volume's own name for the directory
+// (/System/Volumes/Data/private/tmp for /private/tmp) once hid the match.
+func TestDarwinProxySocketNamedAsAWritablePathIsRefused(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "ntc-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(real, "proxy.sock")
+	l, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	names := []string{socket, filepath.Join(dir, "proxy.sock")}
+	if volume := "/System/Volumes/Data" + socket; sameFileAt(volume, socket) {
+		names = append(names, volume)
+	} else {
+		t.Logf("%s is not another name for the socket here", volume)
+	}
+	for _, write := range names {
+		if err := proxySocketOutsideWritePaths(Policy{WritePaths: []string{write}, ProxySocket: socket}); err == nil {
+			t.Errorf("writable path %s is the proxy socket %s, and was not refused", write, socket)
+		}
+	}
+}
+
+// sameFileAt reports whether both paths exist and name one file.
+func sameFileAt(a, b string) bool {
+	x, errA := os.Stat(a)
+	y, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(x, y)
 }

@@ -216,7 +216,7 @@ func metadataFDWorker(kind string) {
 		}
 	}
 	switch kind {
-	case "file":
+	case "file", "fifo":
 		report("fchmod", syscall.Fchmod(4, 0o644))
 	case "dir":
 		// A directory descriptor reaches whatever is under it, and above.
@@ -230,7 +230,8 @@ func metadataFDWorker(kind string) {
 // its own mount namespace. A file or directory the host opened and handed
 // over is on the host's mount, which is not read-only, so the worker could
 // change its mode (and, from a directory, that of anything the user owns).
-// Such a descriptor must stop the worker starting. A pipe is no such thing.
+// Such a descriptor must stop the worker starting. A pipe is no such thing,
+// but a named pipe is a file like any other.
 func TestAllowMetadataRefusesFilesAndDirectoriesOpenedByTheHost(t *testing.T) {
 	exe, _ := os.Executable()
 	if !Available() || MetadataAvailable(HelperConfig{StagePath: exe}) != nil {
@@ -242,6 +243,7 @@ func TestAllowMetadataRefusesFilesAndDirectoriesOpenedByTheHost(t *testing.T) {
 	}{
 		{"a file outside the writable path", "file", true},
 		{"a directory outside the writable path", "dir", true},
+		{"a named pipe outside the writable path", "fifo", true},
 		{"a pipe", "pipe", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -255,6 +257,14 @@ func TestAllowMetadataRefusesFilesAndDirectoriesOpenedByTheHost(t *testing.T) {
 			switch c.kind {
 			case "file":
 				passed, err = os.Open(outside)
+			case "fifo":
+				// Opened for reading and writing, which does not wait for
+				// the other end.
+				outside = filepath.Join(readDir, "theirs.fifo")
+				if err := syscall.Mkfifo(outside, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				passed, err = os.OpenFile(outside, os.O_RDWR, 0)
 			case "dir":
 				passed, err = os.Open(readDir)
 			case "pipe":
@@ -382,4 +392,140 @@ func TestWriteAllFDTransfersLargeSpec(t *testing.T) {
 	if buf.String() != payload {
 		t.Fatalf("read %d bytes, want %d", buf.Len(), len(payload))
 	}
+}
+
+const (
+	refusingProbeMarker = "nt-helper-refusing-probe"
+	hungProbeMarker     = "nt-helper-hung-probe"
+)
+
+func init() {
+	// Stand-ins for a stage answering MetadataAvailable's probe. The first
+	// refuses until the named file exists, as a machine does until its
+	// administrator allows user namespaces; the second never answers.
+	if len(os.Args) >= 3 && os.Args[1] == refusingProbeMarker {
+		if _, err := os.Stat(os.Args[2]); err != nil {
+			fmt.Fprintln(os.Stderr, "user namespaces are not allowed yet")
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	if len(os.Args) >= 2 && os.Args[1] == hungProbeMarker {
+		time.Sleep(time.Hour)
+		os.Exit(1)
+	}
+}
+
+// What stops AllowMetadata can be put right while the host runs: an
+// administrator installs an AppArmor profile, or changes a sysctl. A "no"
+// must therefore be asked again, not remembered for the life of the host.
+// A "yes" is remembered.
+func TestMetadataAvailableAsksAgainAfterARefusal(t *testing.T) {
+	if !Available() {
+		t.Skip("OS enforcement unavailable here")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowed := filepath.Join(t.TempDir(), "allowed")
+	cfg := HelperConfig{StagePath: exe, StageArgs: []string{refusingProbeMarker, allowed}}
+	if err := MetadataAvailable(cfg); !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "not allowed yet") {
+		t.Fatalf("while the machine refuses: %v, want ErrUnavailable with the stage's reason", err)
+	}
+	if err := os.WriteFile(allowed, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := MetadataAvailable(cfg); err != nil {
+		t.Fatalf("after the machine was changed to allow it: %v, want nil", err)
+	}
+	if err := os.Remove(allowed); err != nil {
+		t.Fatal(err)
+	}
+	if err := MetadataAvailable(cfg); err != nil {
+		t.Errorf("a stage that has answered yes was asked again: %v", err)
+	}
+}
+
+// A stage that never answers the probe must not hang the host.
+func TestMetadataAvailableGivesUpOnAStageThatDoesNotAnswer(t *testing.T) {
+	if !Available() {
+		t.Skip("OS enforcement unavailable here")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func(d time.Duration) { metadataProbeTimeout = d }(metadataProbeTimeout)
+	metadataProbeTimeout = 200 * time.Millisecond
+	done := make(chan error, 1)
+	go func() { done <- MetadataAvailable(HelperConfig{StagePath: exe, StageArgs: []string{hungProbeMarker}}) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "did not answer") {
+			t.Errorf("a stage that does not answer: %v, want ErrUnavailable saying so", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("MetadataAvailable is still waiting for a stage that does not answer")
+	}
+}
+
+// The outer stage marks the inner one through its environment. Only a
+// policy with AllowMetadata has an inner stage, and that stage checks for
+// itself that it is in a namespace made for it. For any other policy the
+// mark must change nothing: whoever starts the stage controls its
+// environment, and a mark there once switched off the stage's check of its
+// own binary and let stray descriptors through to the worker.
+func TestStageNamespaceMarkAloneChangesNothing(t *testing.T) {
+	if !Available() {
+		if os.Getenv("NT_REQUIRE_SANDBOX") == "1" {
+			t.Fatal("OS enforcement unavailable here (NT_REQUIRE_SANDBOX=1)")
+		}
+		t.Skip("OS enforcement unavailable here")
+	}
+	exe := resolvedExecutable(t)
+
+	t.Run("the stage still refuses a policy that could rewrite it", func(t *testing.T) {
+		pol := DefaultPolicy(exe)
+		pol.WritePaths = []string{filepath.Dir(exe)}
+		token, err := EncodeStageSpec(StageSpec{Version: SpecVersion, Policy: pol, WorkerPath: exe, WorkerArgs: []string{sameUserExitMarker}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(exe, StageArg, token)
+		cmd.Env = []string{stageNamespaceEnv}
+		out, err := cmd.CombinedOutput()
+		if want := "would let the worker change " + exe; err == nil || !strings.Contains(string(out), want) {
+			t.Errorf("stage: %v, output %q; want it to refuse with %q", err, out, want)
+		}
+	})
+
+	t.Run("the worker still gets only the contract's descriptors", func(t *testing.T) {
+		pipe := func() (*os.File, *os.File) {
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = r.Close(); _ = w.Close() })
+			return r, w
+		}
+		intended, _ := pipe()
+		stray, _ := pipe()
+		specR, specW := pipe()
+		spec, err := EncodeStageSpec(StageSpec{Policy: DefaultPolicy(exe), WorkerPath: exe, WorkerArgs: []string{descriptorsMarker, "3", "5"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := specW.WriteString(spec); err != nil {
+			t.Fatal(err)
+		}
+		_ = specW.Close()
+		cmd := exec.Command(exe, StageArg, "fd:4")
+		cmd.ExtraFiles = []*os.File{intended, specR, stray} // 3, 4, 5
+		cmd.Env = []string{stageNamespaceEnv}
+		out, err := cmd.CombinedOutput()
+		if want := "fd3=open\nfd5=closed\n"; err != nil || string(out) != want {
+			t.Errorf("stage: %v, worker saw %q, want %q", err, out, want)
+		}
+	})
 }

@@ -58,7 +58,7 @@ func Probe() Support {
 			Mechanism:   MechanismSandboxExec,
 			ProxySocket: true,
 			Signals:     true,
-			GPU:         true,
+			GPU:         gpuPresent(),
 			// pkg/confine marked this process restricted as it started.
 			HostEnvironmentHidden: hostEnvironmentHidden(),
 			Deprecated:            true,
@@ -271,6 +271,31 @@ const (
 	gpuShaderCompilerService = "com.apple.MTLCompilerService"
 )
 
+// gpuPresent reports whether this machine has the GPU those rules name. A
+// test replaces it.
+var gpuPresent = func() bool { return appleGPU(sysctlFlag) }
+
+// appleGPU reports whether the machine has Apple's own GPU, given a reader
+// of boolean sysctls: it has on Apple silicon hardware. An Intel Mac has
+// other device classes. So has a virtual machine on Apple silicon, whose
+// GPU is a paravirtual one; rules for it have not been worked out. On
+// either the rules above would grant nothing, so the GPU is reported as
+// absent and a policy that asks for it is refused, as on Linux without a
+// supported driver.
+func appleGPU(flag func(name string) bool) bool {
+	return flag("hw.optional.arm64") && !flag("kern.hv_vmm_present")
+}
+
+// sysctlFlag reports whether the named sysctl exists and is not zero.
+func sysctlFlag(name string) bool {
+	v, err := syscall.SysctlUint32(name)
+	return err == nil && v != 0
+}
+
+// errNoGPU is returned for a policy that asks for the GPU on a machine
+// without it.
+var errNoGPU = fmt.Errorf("%w: no supported GPU on this machine (the GPU of Apple silicon hardware; not an Intel Mac or a virtual machine)", ErrUnavailable)
+
 func ownerCheckedOutsideNamespace(os.FileInfo) bool { return false }
 
 // MetadataAvailable reports whether a worker can be given
@@ -289,20 +314,49 @@ const (
 )
 
 // canonicalExistingPath resolves symlinks and on-disk APFS casing for an
-// existing path via F_GETPATH, falling back to filepath.EvalSymlinks.
+// existing path, as the kernel names it. A directory or a regular file is
+// opened and asked for its path. Anything else (a socket, a named pipe, a
+// device) is not opened: its directory is asked, and its own name kept.
 func canonicalExistingPath(path string) (string, bool) {
-	if fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC, 0); err == nil {
-		var buf [darwinMaxPathLen]byte
-		_, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETPATH, uintptr(unsafe.Pointer(&buf[0])))
-		_ = syscall.Close(fd)
-		if errno == 0 {
-			if n := strings.IndexByte(string(buf[:]), 0); n > 0 {
-				return string(buf[:n]), true
-			}
-		}
+	if canon, ok := openedPath(path); ok {
+		return canon, true
 	}
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		return resolved, true
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", false
+	}
+	if dir, ok := openedPath(filepath.Dir(resolved)); ok {
+		return filepath.Join(dir, filepath.Base(resolved)), true
+	}
+	return resolved, true
+}
+
+// openedPath opens the directory or regular file at path and returns the
+// path the kernel gives for it (F_GETPATH). It opens nothing else: opening
+// a named pipe to read waits until someone writes to it and counts as its
+// reader meanwhile, and opening a device can act on the device. O_NONBLOCK
+// keeps the open from waiting should the file be swapped for one of those
+// after it was examined.
+func openedPath(path string) (string, bool) {
+	var st syscall.Stat_t
+	if err := syscall.Stat(path, &st); err != nil {
+		return "", false
+	}
+	if kind := st.Mode & syscall.S_IFMT; kind != syscall.S_IFDIR && kind != syscall.S_IFREG {
+		return "", false
+	}
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return "", false
+	}
+	var buf [darwinMaxPathLen]byte
+	_, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETPATH, uintptr(unsafe.Pointer(&buf[0])))
+	_ = syscall.Close(fd)
+	if errno != 0 {
+		return "", false
+	}
+	if n := strings.IndexByte(string(buf[:]), 0); n > 0 {
+		return string(buf[:n]), true
 	}
 	return "", false
 }
@@ -548,6 +602,9 @@ func RunStagePolicy(pol Policy, workerPath string, workerArgs []string) error {
 	}
 	if err := refuseWritableStage(pol); err != nil {
 		return err
+	}
+	if pol.GPU && Available() && !gpuPresent() {
+		return errNoGPU
 	}
 	resolvedWorker, err := VerifyBinary(workerPath)
 	if err != nil {

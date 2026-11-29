@@ -6,6 +6,7 @@
 package ntconfine
 
 import (
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -129,6 +130,9 @@ func TestDarwinGPU(t *testing.T) {
 	if !Available() {
 		t.Skip("sandbox-exec unavailable")
 	}
+	if !Probe().GPU {
+		t.Skip("this machine does not have the GPU the profile's rules name")
+	}
 	bin, dir := buildGPUProbe(t)
 	tcp, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -177,6 +181,9 @@ func TestDarwinGPU(t *testing.T) {
 }
 
 func TestDarwinGPUNeedsAWorkingDirectory(t *testing.T) {
+	// Whatever this machine has: a GPU policy is refused sooner without one.
+	defer func(f func() bool) { gpuPresent = f }(gpuPresent)
+	gpuPresent = func() bool { return true }
 	pol := DefaultPolicy("/usr/bin/true")
 	pol.GPU = true
 	if _, _, err := Command(HelperConfig{Policy: pol, WorkerPath: "/usr/bin/true"}); err == nil || !strings.Contains(err.Error(), "Dir") {
@@ -190,7 +197,66 @@ func TestDarwinGPUNeedsAWorkingDirectory(t *testing.T) {
 	if _, _, err := Command(HelperConfig{Policy: noGPU, WorkerPath: "/usr/bin/true"}); err != nil {
 		t.Errorf("a policy without the GPU needs no working directory: %v", err)
 	}
-	if sup := Probe(); sup.Available && !sup.GPU {
-		t.Errorf("Probe = %+v; macOS can grant the GPU", sup)
+}
+
+// The profile's GPU rules name the device of Apple's own GPU. An Intel Mac
+// has other devices, and so has a virtual machine on Apple silicon, so there
+// the rules grant nothing. Probe must not report a GPU it cannot grant.
+func TestDarwinGPUIsReportedOnlyWhereTheRulesNameADevice(t *testing.T) {
+	for _, c := range []struct {
+		name                 string
+		appleSilicon, inside bool
+		want                 bool
+	}{
+		{"Apple silicon hardware", true, false, true},
+		{"an Intel Mac", false, false, false},
+		{"a virtual machine on Apple silicon", true, true, false},
+		{"a virtual machine on an Intel Mac", false, true, false},
+	} {
+		flag := func(name string) bool {
+			switch name {
+			case "hw.optional.arm64":
+				return c.appleSilicon
+			case "kern.hv_vmm_present":
+				return c.inside
+			}
+			t.Errorf("%s: asked for %q", c.name, name)
+			return false
+		}
+		if got := appleGPU(flag); got != c.want {
+			t.Errorf("%s: appleGPU = %v, want %v", c.name, got, c.want)
+		}
+	}
+	if sup := Probe(); sup.Available && sup.GPU != appleGPU(sysctlFlag) {
+		t.Errorf("Probe reports GPU = %v; this machine's own answer is %v", sup.GPU, appleGPU(sysctlFlag))
+	}
+}
+
+// Where the GPU cannot be granted, Probe says so and a policy that asks for
+// it is refused, by the client and by the stage, as on Linux without a
+// supported driver. Before, the worker started and found no device.
+func TestDarwinWithoutItsGPUAPolicyThatAsksForItIsRefused(t *testing.T) {
+	if !Available() {
+		t.Skip("sandbox-exec unavailable")
+	}
+	defer func(f func() bool) { gpuPresent = f }(gpuPresent)
+	gpuPresent = func() bool { return false }
+	if Probe().GPU {
+		t.Error("Probe reports a GPU on a machine without the one the rules name")
+	}
+	dir := t.TempDir()
+	pol := DefaultPolicy("/usr/bin/true", dir)
+	pol.GPU = true
+	if _, _, err := Command(HelperConfig{Policy: pol, WorkerPath: "/usr/bin/true", Dir: dir}); !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "GPU") {
+		t.Errorf("Command with a GPU policy: %v, want ErrUnavailable naming the GPU", err)
+	}
+	// The stage makes the check before it looks at the worker, so a worker
+	// that does not exist shows which of the two refused.
+	if err := RunStagePolicy(pol, filepath.Join(dir, "no-such-worker"), nil); !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "GPU") {
+		t.Errorf("the stage with a GPU policy: %v, want ErrUnavailable naming the GPU", err)
+	}
+	pol.GPU = false
+	if _, _, err := Command(HelperConfig{Policy: pol, WorkerPath: "/usr/bin/true", Dir: dir}); err != nil {
+		t.Errorf("a policy without the GPU: %v, want it to start", err)
 	}
 }

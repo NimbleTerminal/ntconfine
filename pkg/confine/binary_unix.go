@@ -19,6 +19,14 @@ func ownHardLinked(info os.FileInfo) bool {
 	return ok && uint64(raw.Nlink) > 1 && raw.Uid == uint32(os.Geteuid())
 }
 
+// sameDevice reports whether a and b are on the same filesystem, the only
+// place a hard link to either can be. Unknown counts as the same.
+func sameDevice(a, b os.FileInfo) bool {
+	x, okA := a.Sys().(*syscall.Stat_t)
+	y, okB := b.Sys().(*syscall.Stat_t)
+	return !okA || !okB || x.Dev == y.Dev
+}
+
 // verifyStageBinary refuses a stage binary that someone other than this user
 // or root could have replaced or changed, as the root package's VerifyBinary
 // and the Rust client do, and returns its path with symbolic links resolved.

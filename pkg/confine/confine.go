@@ -147,12 +147,16 @@ type Policy struct {
 	// namespace of its own in which everything but WritePaths is
 	// read-only, and the kernel refuses them there. The setuid and setgid
 	// bits stay refused. Inside that namespace files owned by anyone but
-	// the worker's user appear to belong to "nobody".
+	// the worker's user appear to belong to "nobody". Each WritePaths
+	// entry is a mount of its own there, so a rename or a hard link from
+	// one entry to another fails as it does between filesystems (EXDEV);
+	// within one entry both work.
 	//
 	// The read-only mounts do not cover a file or directory the host
 	// opened: the stage does not start a worker that inherits one (in
 	// ExtraFiles, or as standard input or output), and a host must not
-	// send one over a socket afterwards. Pipes and sockets are fine.
+	// send one over a socket afterwards. Unnamed pipes and sockets are
+	// fine; a named pipe is a file like any other.
 	//
 	// That needs an unprivileged user namespace with full rights inside
 	// it, which some systems withhold (Ubuntu 23.10 and later, unless an

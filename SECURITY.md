@@ -27,7 +27,7 @@ untrusted queries).
 | Outbound or inbound network connections (`socket`, TCP/UDP, Unix domain sockets), except the one host-owned socket a policy may name in `Policy.ProxySocket` (section 5) and, with `Policy.GPU` on Linux, inbound connections to a socket the worker listens on (section 6) | **Hard kernel RSS/VM enforcement on macOS** (Darwin ignores `setrlimit(RLIMIT_AS)`; macOS hosts must enforce per-request deadlines and payload caps in their IPC protocol) |
 | Terminal escape injection via `/dev/tty` or raw worker `stderr` | |
 | Signaling any process outside the sandbox (`kill`, `tgkill`, `pidfd_send_signal`, or a descriptor's owner), and by default any process but the worker's own first one (section 7), or host FD/memory theft (`pidfd_getfd`, `process_vm_readv`, `ptrace`) | |
-| Reaching other processes of the same user through what the kernel guards by user alone: changing their resource limits, or using their System V shared memory, semaphores and message queues (Linux); listing processes or reading another process's information (macOS) | |
+| Reaching other processes of the same user through what the kernel guards by user alone: changing their resource limits, or using their System V shared memory, semaphores and message queues, or their POSIX message queues (Linux); listing processes or reading another process's information (macOS) | |
 | Rewriting a binary that later runs outside the sandbox, the stage or the host's own executable: a policy that would allow it is refused (section 2) | |
 | Reading the environment the host was started with: on Linux any process's outside the sandbox, on macOS that of every process that links `ntconfine` (section 4) | |
 | Passing a root host's capabilities to the worker: the Linux stage gives up every capability before the worker runs | |
@@ -113,9 +113,20 @@ executables:
      `WritePaths` entry. Files are compared, not names, as Landlock compares
      them: a symbolic link, a bind mount, a macOS firmlink or a name in
      another case does not hide a match.
-   - A file with a second hard link can be changed through that link,
-     wherever it is. A binary owned by this user with more than one link is
-     therefore refused while the policy has any write path.
+   - On Linux a filesystem can be mounted in more than one place, whole or
+     in part (a bind mount; a volume and a subpath of it in a container),
+     and a file in it then has a path under each. Every such path is
+     checked, from the mount table. Before that was done, a worker whose
+     write path held the binary's volume by a second mount rewrote the
+     binary (Linux 7.0.14, 2026-11-27).
+   - A file with a second hard link can be changed through that link. For
+     a binary owned by this user that has one, every write path on the
+     binary's filesystem is searched, and the policy is refused if a link is
+     found there or a directory there cannot be read. A link outside every
+     write path is no risk: a worker cannot write there, and cannot bring a
+     file from outside its write paths into them, by a link of its own or by
+     moving it. Build tools leave such links: cargo links
+     `target/debug/<name>` to its copy under `deps`.
    - Binaries the worker runs, such as `WorkerPath` and `ExecPaths`, are not
      included. A worker that rewrites one only changes what later runs inside
      the same sandbox.
@@ -125,7 +136,11 @@ executables:
    (`TestStartRefusesAPolicyThatCouldRewriteTheHost`,
    `TestStartRefusesAPolicyThatCouldRewriteTheStage`,
    `TestStageRefusesAPolicyThatCouldRewriteIt`,
-   `TestCheckOutsideWritePaths`.)
+   `TestCheckOutsideWritePaths`, `TestCheckOutsideWritePathsFindsHardLinks`,
+   `TestWorkerCannotLinkAnOutsideFileIntoItsWritePaths`,
+   `TestOtherNamesFollowsTheMountTable`. Two need root to mount and are
+   skipped otherwise: `TestCheckOutsideWritePathsFollowsASecondMount` and
+   `TestCheckOutsideWritePathsFindsAHardLinkOnAMountBelow`.)
 
 ---
 
@@ -257,6 +272,7 @@ Network and IPC rights are handled with no allow rules, so they are denied outri
   - **Cross-process signals and FD/memory inspection:** `kill`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `pidfd_send_signal`, `pidfd_open`, `pidfd_getfd`, `process_vm_readv`, `process_vm_writev`, `process_madvise`, `ptrace`, `kcmp`.
   - **Namespaces, mounts, and root changes:** `unshare`, `setns`, `mount`, `umount2`, `pivot_root`, `chroot`, `open_tree`, `move_mount`, `fsopen`, `fsconfig`, `fsmount`, `fspick`, `mount_setattr`, `open_tree_attr`.
   - **System V IPC, shared by every process of the same user:** `shmget`, `shmat`, `shmctl`, `shmdt`, `semget`, `semop`, `semtimedop`, `semctl`, `msgget`, `msgsnd`, `msgrcv`, `msgctl`.
+  - **POSIX message queues, shared by every process of the same user:** `mq_open`, `mq_unlink`, `mq_timedsend`, `mq_timedreceive`, `mq_notify`, `mq_getsetattr`.
   - **Kernel attack surface and keyrings:** `init_module`, `finit_module`, `bpf`, `io_uring_setup`, `io_uring_enter`, `io_uring_register`, `userfaultfd`, `perf_event_open`, `kexec_load`, `kexec_file_load`, `keyctl`, `add_key`, `request_key`.
   - **Filesystem metadata mutation:** `truncate`, `chmod`, `fchmod`, `fchmodat`, `fchmodat2`, `chown`, `lchown`, `fchown`, `fchownat`, `utime`, `utimes`, `futimesat`, `utimensat`, `setxattr`, `lsetxattr`, `fsetxattr`, `setxattrat`, `removexattr`, `lremovexattr`, `fremovexattr`, `removexattrat`, `file_setattr`.
 - **Not present on `arm64`** (the kernel has no such syscall there): `chmod`, `chown`, `lchown`, `utime`, `utimes`, `futimesat`.
@@ -616,8 +632,12 @@ and removing and recreating nodes under `/dev/char`.
 
 ### Limits and what is not done
 
-- **Apple silicon only.** The device class named in the rule is Apple's own GPU. An Intel Mac
-  has different ones; there the grant gives the worker nothing and Metal finds no device.
+- **Apple silicon hardware only.** The device class named in the rule is Apple's own GPU. An
+  Intel Mac has different ones, and so has a virtual machine on Apple silicon, whose GPU is
+  a paravirtual one; the rules for those have not been worked out, and neither machine was
+  run. On either, `Probe` reports no GPU and a policy that sets `GPU` is refused, by the
+  client and by the stage (`TestDarwinGPUIsReportedOnlyWhereTheRulesNameADevice`,
+  `TestDarwinWithoutItsGPUAPolicyThatAsksForItIsRefused`).
 - **On Linux, the NVIDIA driver only.** A policy that sets `GPU` on a machine without its
   device nodes is refused. Other drivers (the DRM render nodes that Vulkan and OpenCL use on
   AMD and Intel hardware) have not been worked out. x86-64 with NVIDIA has not been run; it
@@ -667,7 +687,7 @@ Linux 7.0, 7.1.0 and 7.3.4 (aarch64, 2026-11-15):
 | A process it started, and a process that one started | Allowed |
 | A process it started that has since confined itself further | Allowed |
 | The host process that started it | Refused |
-| Any other process of the same user outside the sandbox, by `kill`, `tgkill` or a pidfd | Refused |
+| Any other process of the same user outside the sandbox, by process ID, thread ID or a pidfd | Refused |
 | A worker in another sandbox, the same policy included | Refused |
 | Every process at once (`kill -1`) | Reaches only the sandbox; processes outside were sent a real `SIGTERM` this way in a test and survived |
 | An outside process through asynchronous I/O ownership (`F_SETOWN`) | Not delivered |
@@ -683,8 +703,8 @@ the simulator that nothing else about the filter changes.
 - **Which process IDs exist on the machine.** A signal to a process outside is refused with
   one error and a signal to a process ID that does not exist with another. The worker
   learns nothing else about them.
-- The other ways to send a signal (`rt_sigqueueinfo`, `rt_tgsigqueueinfo`,
-  `pidfd_send_signal`) stay refused.
+- The other ways to send a signal stay refused; they are in the generated region of
+  section 3.
 
 ### Requirements and what is not verified
 
@@ -733,8 +753,10 @@ therefore examines every descriptor the worker inherits and does not start the w
 one is a directory (even on a read-only mount, because relative lookup from it walks the
 host's mount table and can cross onto a writable mount) or a named file or device on a
 mount that is not read-only. It opens
-`/dev/null` again inside the namespace. A pipe, a socket and a file with no name (a memfd)
-pass. Hand such a worker a path to open, not a descriptor. **The stage cannot see a
+`/dev/null` again inside the namespace. An unnamed pipe, a socket and a file with no name
+(a memfd) pass. A named pipe does not: it is a file like any other, told apart from an
+unnamed one by the filesystem it is on. Hand such a worker a path to open, not a
+descriptor. **The stage cannot see a
 descriptor sent to the worker later over a socket**; see *What it exposes* below.
 
 1. The stage starts itself again inside a new user namespace and a new mount namespace,
@@ -743,7 +765,10 @@ descriptor sent to the worker later over a socket**; see *What it exposes* below
    descriptors and does nothing but wait.
 2. The inner stage checks that it is in a user namespace made for it, one that maps a
    single user. In anything else, the machine's own namespace included, it touches no mount
-   and the worker does not start.
+   and the worker does not start. The outer stage marks the inner one through its
+   environment, which whoever starts a stage controls; the mark is believed only for a
+   policy that sets this option, and for any other it changes nothing
+   (`TestStageNamespaceMarkAloneChangesNothing`).
 3. It makes the mounts private, bind-mounts each writable path onto itself, makes every
    mount read-only, makes those binds writable again, and checks the result.
 4. It examines the descriptors the worker inherits, as above.
@@ -759,6 +784,10 @@ descriptor sent to the worker later over a socket**; see *What it exposes* below
   remark on it.
 - **A filesystem mounted inside a writable path stays read-only** unless it is listed in
   `WritePaths` itself.
+- **Each `WritePaths` entry is a mount of its own**, so a rename or a hard link from one
+  entry to another fails as it does between two filesystems. Within one entry both work.
+  A worker that moves files between two directories needs their common parent listed
+  instead (seen on Linux 7.0.14, 2026-11-27; without the option both work).
 - **The set-ID bits stay refused** on the calls that set a mode (section 3). This does not
   cover the mode given when a file is created; see below.
 - With `Policy.GPU` the proc filesystem is left as it was, because the NVIDIA library
@@ -780,11 +809,13 @@ descriptor sent to the worker later over a socket**; see *What it exposes* below
   whatever the path names by then:
   `TestOverflowOwnerIsAcceptedOnlyForTheFileTheOuterStageChecked`.)
 - `TestAllowMetadataRefusesFilesAndDirectoriesOpenedByTheHost`, on Linux 7.0.14 (aarch64,
-  Docker Desktop) as root and as an unprivileged user (2026-11-18): a worker handed a file
-  or a directory the host opened does not start, and one handed a pipe does. Before the
-  check existed the same test changed the file's mode through the descriptor, and through
-  the directory descriptor that of a file reached by a path through `..`. Standard input,
-  which is `/dev/null`, can no longer have its mode changed by a worker running as root.
+  Docker Desktop) as root and as an unprivileged user (2026-11-18, the named pipe
+  2026-11-27): a worker handed a file, a directory or a named pipe the host opened does
+  not start, and one handed an unnamed pipe does. Before the check existed the same test
+  changed the file's mode through the descriptor, and through the directory descriptor
+  that of a file reached by a path through `..`; before a named pipe was told apart from
+  an unnamed one, it changed the named pipe's mode. Standard input, which is `/dev/null`,
+  can no longer have its mode changed by a worker running as root.
 - `TestAllowMetadataWorkerLifecycle`: the worker's stderr reaches the host, and closing the
   helper leaves no process behind.
 - `TestMetadataFilterChangesOnlyMetadataCalls`, in the simulator for both architectures.
@@ -802,7 +833,10 @@ descriptor sent to the worker later over a socket**; see *What it exposes* below
 
 It needs an unprivileged user namespace with full rights inside it. Where the system
 withholds that, the worker does not start, with `ErrUnavailable` and the reason, whatever
-`AllowUnsandboxed` says. `MetadataAvailable` runs the stage once to find out.
+`AllowUnsandboxed` says. `MetadataAvailable` runs the stage to find out. It remembers a
+yes. A no is asked again each time, because an administrator can put right what stopped
+it while the host runs (`TestMetadataAvailableAsksAgainAfterARefusal`), and a stage that
+does not answer is given up on (`TestMetadataAvailableGivesUpOnAStageThatDoesNotAnswer`).
 
 - **Ubuntu 23.10 and later** let an unprivileged program create a user namespace but give
   it no rights inside unless an AppArmor profile names the program. Confirmed on Ubuntu
@@ -818,7 +852,8 @@ withholds that, the worker does not start, with `ErrUnavailable` and the reason,
 
 - **The mount and user namespace code in the kernel**, to the stage, before the worker
   runs. The worker itself cannot reach it: it has no capability, and the filter refuses
-  `mount`, `umount2`, `mount_setattr`, `unshare`, `setns` and the rest as before.
+  the calls that change mounts and namespaces as before (the generated region of
+  section 3).
 - **A process outside the sandbox for as long as the worker runs**: the outer stage. It
   runs no code but this library's wait loop, and the worker cannot signal it (Landlock's
   scope, or the filter where that is missing) or trace it.

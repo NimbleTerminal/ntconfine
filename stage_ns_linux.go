@@ -24,6 +24,7 @@ package ntconfine
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -42,8 +43,9 @@ import (
 )
 
 const (
-	// stageNamespaceEnv marks the inner stage. It is a hint only: the inner
-	// stage checks for itself that it is where it should be.
+	// stageNamespaceEnv marks the inner stage. It is a hint only, believed
+	// for a policy with AllowMetadata and for the probe: the inner stage
+	// checks for itself that it is where it should be.
 	stageNamespaceEnv = "NTCONFINE_STAGE_NAMESPACE=1"
 	// stageWorkerFDEnv names, for the inner stage, the descriptor on which
 	// the outer stage holds the worker binary it checked.
@@ -59,6 +61,11 @@ const (
 	msRec           = 0x4000
 	msPrivate       = 1 << 18
 	stRdonly        = 0x1
+
+	// The filesystems that hold a pipe made by pipe(2) and a socket: such a
+	// descriptor names no file anyone else can reach.
+	pipefsMagic = 0x50495045
+	sockfsMagic = 0x534F434B
 
 	capSysAdmin        = 21 // to change the mounts
 	capSetpcap         = 8  // to empty the capability bounding set afterwards
@@ -380,8 +387,10 @@ func makeMountsReadOnly(writable []string, keepProc bool) error {
 // owns (fchmodat with a path through "..").
 //
 // So:
-//   - a pipe, a socket and an anonymous descriptor (epoll, eventfd) name no
-//     file and stay;
+//   - a pipe made by pipe(2), a socket and an anonymous descriptor (epoll,
+//     eventfd) name no file and stay;
+//   - a named pipe, or a socket's file opened by its path, is a file like
+//     any other: the two are told apart by the filesystem they are on;
 //   - a directory is always refused, even on a read-only mount: relative
 //     lookup from it (".." or a submount) walks the host's mount table and
 //     can cross onto a writable host mount;
@@ -416,7 +425,7 @@ func confineInheritedDescriptors() error {
 			return fmt.Errorf("ntconfine: descriptor %d: %w", fd, err)
 		}
 		kind := st.Mode & syscall.S_IFMT
-		if kind == syscall.S_IFIFO || kind == syscall.S_IFSOCK || kind == 0 {
+		if kind == 0 {
 			continue
 		}
 		var fs syscall.Statfs_t
@@ -424,6 +433,8 @@ func confineInheritedDescriptors() error {
 			return fmt.Errorf("ntconfine: descriptor %d: %w", fd, err)
 		}
 		switch {
+		case kind == syscall.S_IFIFO && fs.Type == pipefsMagic:
+		case kind == syscall.S_IFSOCK && fs.Type == sockfsMagic:
 		case kind != syscall.S_IFDIR && fs.Flags&stRdonly != 0:
 		case kind == syscall.S_IFREG && st.Nlink == 0:
 		case kind == syscall.S_IFCHR && st.Rdev == null.Rdev:
@@ -438,9 +449,13 @@ func confineInheritedDescriptors() error {
 				what = "directory"
 			case syscall.S_IFCHR, syscall.S_IFBLK:
 				what = "device"
+			case syscall.S_IFIFO:
+				what = "named pipe"
+			case syscall.S_IFSOCK:
+				what = "socket file"
 			}
 			return fmt.Errorf("ntconfine: descriptor %d is a %s the host opened (%s). Policy.AllowMetadata confines metadata changes "+
-				"with read-only mounts, which do not cover it: pass the worker a path to open, a pipe or a socket instead", fd, what, name)
+				"with read-only mounts, which do not cover it: pass the worker a path to open, an unnamed pipe or a socket instead", fd, what, name)
 		}
 	}
 	return nil
@@ -526,13 +541,19 @@ func runStageProbe() error {
 	return nil
 }
 
-var metadataProbes sync.Map // stage command line -> error or nil
+// metadataProbes holds the stage command lines that have answered yes.
+var metadataProbes sync.Map
+
+// metadataProbeTimeout is how long MetadataAvailable waits for the stage.
+var metadataProbeTimeout = 10 * time.Second
 
 // MetadataAvailable reports whether a worker started with cfg's stage can be
 // given Policy.AllowMetadata on this machine: nil if so, otherwise an error
-// wrapping ErrUnavailable that says what stopped it. It runs the stage once
-// to find out and remembers the answer. StartHelper and Command call it for
-// a policy that sets AllowMetadata.
+// wrapping ErrUnavailable that says what stopped it. It runs the stage to
+// find out, waiting ten seconds at most. A yes is remembered. A no is not,
+// so it costs one run of the stage each time: what stopped it (an AppArmor
+// profile, a sysctl) can be put right while the host runs. StartHelper and
+// Command call it for a policy that sets AllowMetadata.
 func MetadataAvailable(cfg HelperConfig) error {
 	if !Available() {
 		return ErrUnavailable
@@ -551,30 +572,27 @@ func MetadataAvailable(cfg HelperConfig) error {
 		return ErrCgoStage
 	}
 	key := stagePath + "\x00" + strings.Join(cfg.StageArgs, "\x00")
-	if v, ok := metadataProbes.Load(key); ok {
-		if v == nil {
-			return nil
-		}
-		return v.(error)
+	if _, ok := metadataProbes.Load(key); ok {
+		return nil
 	}
-	cmd := exec.Command(stagePath, append(slices.Clone(cfg.StageArgs), StageArg, stageProbeToken)...)
+	ctx, cancel := context.WithTimeout(context.Background(), metadataProbeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, stagePath, append(slices.Clone(cfg.StageArgs), StageArg, stageProbeToken)...)
 	cmd.Env = []string{}
 	// A host that is its own stage may report on either stream.
 	var stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stderr, &stderr
 	cmd.WaitDelay = 5 * time.Second
-	var result error
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("%w: the stage did not answer within %v whether Policy.AllowMetadata works here", ErrUnavailable, metadataProbeTimeout)
+		}
 		detail := confine.SanitizeTerminalText(stderr.String())
 		if detail == "" {
 			detail = err.Error()
 		}
-		result = fmt.Errorf("%w: %s", ErrUnavailable, strings.TrimPrefix(detail, ErrUnavailable.Error()+": "))
+		return fmt.Errorf("%w: %s", ErrUnavailable, strings.TrimPrefix(detail, ErrUnavailable.Error()+": "))
 	}
-	if result == nil {
-		metadataProbes.Store(key, nil)
-	} else {
-		metadataProbes.Store(key, result)
-	}
-	return result
+	metadataProbes.Store(key, true)
+	return nil
 }

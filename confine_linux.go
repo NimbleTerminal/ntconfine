@@ -114,6 +114,10 @@ func Probe() Support {
 	}
 }
 
+// errNoGPU is returned for a policy that asks for the GPU on a machine
+// without a supported one.
+var errNoGPU = fmt.Errorf("%w: no supported GPU device on this machine (looked for the NVIDIA device nodes)", ErrUnavailable)
+
 // gpuDeviceNodes returns the GPU device nodes present on this machine.
 func gpuDeviceNodes() []string {
 	var nodes []string
@@ -398,30 +402,39 @@ func RunStage(args []string) error {
 	default:
 		return fmt.Errorf("ntconfine: usage: %s <spec>", StageArg)
 	}
-	inner := inStageNamespace()
+	marked := inStageNamespace()
 	if token == stageProbeToken {
-		if inner {
+		if marked {
 			return runStageProbe()
 		}
 		return runInNamespace(args, token, "", -1)
 	}
 	argToken := token
-	if fromFD, ok, err := confine.ReadSpecFromFD(token); ok {
+	fromFD, specFromFD, err := confine.ReadSpecFromFD(token)
+	if specFromFD {
 		if err != nil {
 			return err
 		}
 		token = fromFD
-		// The inner stage of a namespace inherits only what the outer one
-		// kept, and the descriptors the outer one opens for it on purpose.
-		if specFD, ok := specDescriptor(argToken); ok && !inner {
-			if err := keepOnlyContractDescriptors(specFD); err != nil {
-				return err
-			}
-		}
 	}
 	spec, err := DecodeStageSpec(token)
 	if err != nil {
 		return err
+	}
+	// The mark comes from the environment, which whoever starts the stage
+	// controls. It is believed only for a policy with AllowMetadata, the
+	// one kind that has an inner stage: that stage then checks that it is
+	// in a namespace made for it before it changes anything
+	// (makeMountsReadOnly). For any other policy the mark changes nothing.
+	inner := marked && spec.Policy.AllowMetadata
+	if specFromFD && !inner {
+		// The inner stage of a namespace inherits only what the outer one
+		// kept, and the descriptors the outer one opens for it on purpose.
+		if specFD, ok := specDescriptor(argToken); ok {
+			if err := keepOnlyContractDescriptors(specFD); err != nil {
+				return err
+			}
+		}
 	}
 	if spec.Policy.AllowMetadata && !inner {
 		// Everything is checked again by the inner stage; checking here
@@ -555,7 +568,7 @@ func runStagePolicy(pol Policy, workerPath string, workerArgs []string, inNamesp
 	}
 	gpuNodes := gpuDeviceNodes()
 	if pol.GPU && len(gpuNodes) == 0 {
-		return fmt.Errorf("%w: no supported GPU device on this machine (looked for the NVIDIA device nodes)", ErrUnavailable)
+		return errNoGPU
 	}
 	resolvedWorker, err := VerifyBinary(workerPath)
 	releasePinnedWorker()

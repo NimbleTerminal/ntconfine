@@ -264,7 +264,7 @@ one grants and exposes (sections 3 and 5 to 8).
 | `Policy.AllowSignals` | Signalling the processes in the worker's own sandbox: the ones it starts, and a started process signalling itself. Without it a shell cannot stop a job, `timeout` cannot fire, and `abort()` in a child does not work. Nothing outside the sandbox can be signalled either way | Linux 6.12 or later (Landlock ABI 6); refused on older kernels. No effect on macOS, where a worker cannot start a process |
 | `Policy.AllowMetadata` | Changing the mode, timestamps, owner and attributes of files under `WritePaths`, and nowhere else. Without it `touch`, `chmod`, `cp -p`, `tar`, a linker and `git init` all fail on Linux | Linux where an unprivileged user namespace has full rights: not Ubuntu 23.10+ until the AppArmor profile in `packaging/apparmor` is installed, and not most containers. No effect on macOS |
 | `Policy.ProxySocket` | Connecting to one Unix stream socket that the host listens on, and to nothing else. Put the allowlist and any credentials in the host process behind it | macOS; Linux 7.1 or later (Landlock ABI 9). Refused on older kernels |
-| `Policy.GPU` | GPU computation | Apple silicon; Linux with the NVIDIA driver |
+| `Policy.GPU` | GPU computation | Apple silicon hardware (refused on an Intel Mac and in a virtual machine); Linux with the NVIDIA driver |
 | `HelperConfig.Dir` | The worker's working directory. Required with `Policy.GPU`, and must be a directory the worker may read | Everywhere |
 
 ```go
@@ -311,8 +311,9 @@ Things to know before relying on them:
   outside the sandbox, so a worker that could rewrite one would have its code run
   unconfined the next time it starts. Such a policy is refused before anything starts, by
   every client and by the stage itself. A directory above the binary counts, however it
-  is named, and so does a second hard link to a binary you own. Install binaries outside
-  the directories a worker may write; in the single-binary pattern, that means outside
+  is named, and so does a write path that holds another hard link to a binary you own
+  (a link anywhere else is fine, such as the one `cargo build` leaves under
+  `target/debug/deps`). Install binaries outside the directories a worker may write; in the single-binary pattern, that means outside
   the worker's scratch directory (`SECURITY.md` section 2).
 - **The proxy socket must not be under a `WritePaths` entry**, must exist before the worker
   starts, and on Linux must not be recreated while a worker is running: the worker's access
@@ -330,8 +331,13 @@ Things to know before relying on them:
   directories.** A file or directory the host opened is on the host's mount, where nothing
   stops the worker changing its mode, times and attributes (and, from a directory, those
   of other files). The stage refuses to start a worker that inherits one, in `ExtraFiles`
-  or as standard input or output; pipes and sockets are fine. Do not send one over the
-  connection afterwards either: the stage cannot see that.
+  or as standard input or output; unnamed pipes and sockets are fine, a named pipe (FIFO)
+  is not. Do not send one over the connection afterwards either: the stage cannot see
+  that.
+- **With `AllowMetadata` on Linux, a rename or hard link from one `WritePaths` entry to
+  another fails** with "invalid cross-device link", as between two filesystems: each entry
+  is a mount of its own in the worker's namespace. Within one entry both work. If the
+  worker moves files between two directories, list their common parent instead.
 - **`Policy.GPU` together with `ProxySocket` lets a Linux worker listen on a Unix stream
   socket** under an abstract name, not only on the sequenced-packet kind the NVIDIA
   library uses. If that matters, leave `ProxySocket` unset and pass the worker a connected
