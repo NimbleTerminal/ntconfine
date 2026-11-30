@@ -286,8 +286,9 @@ On macOS, `ntconfine` generates a Seatbelt (`(version 1)`) profile via
 `HelperPolicy(pol)` and executes `/usr/bin/sandbox-exec -f <profilePath>`:
 
 1. **No policy paths in `argv`:** Both `StartHelper`/`Command` and
-   `RunStagePolicy` write the SBPL profile to a `0600` file in a directory of
-   their own under `os.TempDir()` and pass `-f <profilePath>` (never `-p <sbpl>`),
+   `RunStagePolicy` write the SBPL profile to a `0600` file in a directory kept
+   for profiles under `os.TempDir()`, one per user that only that user can
+   enter, and pass `-f <profilePath>` (never `-p <sbpl>`),
    so allowed paths are not exposed in `ps` / `sysctl kern.procargs2`.
    **No worker can write a profile.** A policy may well make the temporary
    directory writable, and a worker that could write there would replace the
@@ -479,7 +480,7 @@ The exact rules are in the generated regions of sections 2, 3 and 4, rendered fr
 | | Rule | Verified by |
 | --- | --- | --- |
 | **macOS** | One `network-outbound` rule naming the socket, placed after the blanket network deny (section 4). The directory's symlinks are resolved; the profile names the real path. | `TestProxySocketIsTheOnlyWayOut`, `TestDarwinProxySocketIsTheOnlyWayOut`: a confined process reaches its proxy socket and fails to reach a second Unix socket, loopback TCP, UDP, or to listen. |
-| **Linux** | Seccomp replaces the flat denial of `socket` with a block that allows only Unix stream sockets, and refuses naming a socket and listening. Landlock grants the right to resolve a Unix socket on that one file (section 3). The abstract-socket scope stays on. | `TestProxySocketIsTheOnlyWayOut` on real kernels: Linux 7.1.0 (Landlock ABI 9) and 7.3.4 (ABI 10), aarch64, Ubuntu mainline builds in a KVM guest, as an unprivileged user (2026-11-15). The worker reaches its proxy socket and fails to reach a second Unix socket, the host's abstract socket, TCP, UDP, any other socket family, or to bind or listen. On Linux 7.0 (ABI 8) the same test confirms the policy is refused. The seccomp block is also checked in the BPF simulator for both architectures. **Not run on x86-64**, and not through `task test-sandbox-linux` itself, which needs a Docker host with such a kernel. |
+| **Linux** | Seccomp replaces its flat denial of new sockets with a block that allows only Unix stream sockets, and refuses naming a socket and listening (the generated region of section 3). Landlock grants the right to resolve a Unix socket on that one file (section 3). The abstract-socket scope stays on. | `TestProxySocketIsTheOnlyWayOut` on real kernels: Linux 7.1.0 (Landlock ABI 9) and 7.3.4 (ABI 10), aarch64, Ubuntu mainline builds in a KVM guest, as an unprivileged user (2026-11-15). The worker reaches its proxy socket and fails to reach a second Unix socket, the host's abstract socket, TCP, UDP, any other socket family, or to bind or listen. On Linux 7.0 (ABI 8) the same test confirms the policy is refused. The seccomp block is also checked in the BPF simulator for both architectures. **Not run on x86-64**, and not through `task test-sandbox-linux` itself, which needs a Docker host with such a kernel. |
 
 ### Requirements and refusals
 
@@ -526,7 +527,7 @@ The exact rules are in the generated regions of sections 2, 3 and 4, rendered fr
   a network namespace with a relay inside it. That is not implemented.
 - The alternative that needs no rule at all remains available and is tighter still: pass an
   already-connected socket in `HelperConfig.ExtraFiles`. A worker can read and write an
-  inherited descriptor with `socket` fully denied. Use that for workers you write yourself.
+  inherited descriptor with new sockets fully denied. Use that for workers you write yourself.
 
 ---
 
@@ -690,7 +691,7 @@ Linux 7.0, 7.1.0 and 7.3.4 (aarch64, 2026-11-15):
 | Any other process of the same user outside the sandbox, by process ID, thread ID or a pidfd | Refused |
 | A worker in another sandbox, the same policy included | Refused |
 | Every process at once (`kill -1`) | Reaches only the sandbox; processes outside were sent a real `SIGTERM` this way in a test and survived |
-| An outside process through asynchronous I/O ownership (`F_SETOWN`) | Not delivered |
+| An outside process through asynchronous I/O ownership (the calls are in the generated region of section 3) | Not delivered |
 
 `TestAllowSignalsStaysInsideTheSandbox` checks the first, second and the refusals through
 the whole stage on a real kernel; `TestSignalsFilterChangesOnlyKillTgkillTkill` checks in
@@ -857,6 +858,11 @@ does not answer is given up on (`TestMetadataAvailableGivesUpOnAStageThatDoesNot
 - **A process outside the sandbox for as long as the worker runs**: the outer stage. It
   runs no code but this library's wait loop, and the worker cannot signal it (Landlock's
   scope, or the filter where that is missing) or trace it.
+- **Every filesystem mounted when the worker started stays in use until it ends.** The
+  stage's mount namespace has a copy of each mount. A disk or share that is unmounted
+  meanwhile disappears for the host, but its device stays busy: it cannot be ejected, and
+  an encrypted volume cannot be closed, until the worker has exited. From the kernel's
+  rules for mount namespaces; not run. Not closed.
 - **A descriptor sent to the worker while it runs** (over its connection to the host or
   its proxy socket, as `SCM_RIGHTS`) is outside the read-only mounts like any descriptor
   the host opened, and arrives after the stage has looked. A host must not send a worker

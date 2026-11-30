@@ -173,6 +173,13 @@ Everything since v0.2.0, to be released as v0.3.0.
   and dtrace cannot attach to it. The programs it runs are not marked.
 - The CI and release workflows pin each GitHub Action to a commit.
 
+### Fixed
+
+- **macOS: a policy path may hold a character that is not printable.** A path with, say, an
+  ideographic space, a no-break space or the joiner of an emoji name was written into the
+  profile in a form the profile language does not read. The rule matched nothing, and the
+  worker was refused a path its policy granted. Affects every release since v0.1.0.
+
 ### Known and not closed
 
 Each is described in `SECURITY.md`, in section 1 unless another section is named.
@@ -183,6 +190,9 @@ Each is described in `SECURITY.md`, in section 1 unless another section is named
   leave `ProxySocket` unset and pass a connected socket in `ExtraFiles` (section 6).
 - **`Policy.AllowMetadata` does not cover a descriptor sent to the worker while it runs**
   (`SCM_RIGHTS`). A host must not send one for a file or a directory (section 8).
+- **`Policy.AllowMetadata` keeps every mounted filesystem in use while the worker runs.** A
+  disk or share unmounted meanwhile cannot be ejected, or an encrypted volume closed, until
+  the worker exits (section 8).
 - **A worker can create a file with a set-ID bit** by giving the mode when it creates the
   file, with or without `AllowMetadata` (section 8).
 - **Linux: a worker can lower the priority, CPU placement and scheduling class of another

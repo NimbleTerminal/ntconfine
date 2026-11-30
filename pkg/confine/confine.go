@@ -61,7 +61,7 @@ type Support struct {
 	LandlockABI int  // 3..10 on Linux when Available (capped at the highest ABI this package handles); 0 elsewhere
 	ProxySocket bool // true when Policy.ProxySocket can be enforced here (Landlock ABI >= 9, or macOS)
 	Signals     bool // true when Policy.AllowSignals can be enforced here (Landlock ABI >= 6; on macOS there is nothing to enforce)
-	GPU         bool // true when Policy.GPU can be granted here (macOS, or Linux with the NVIDIA device nodes present)
+	GPU         bool // true when Policy.GPU can be granted here (Apple silicon hardware, or Linux with the NVIDIA device nodes present)
 	// HostEnvironmentHidden is true when a confined worker cannot read the
 	// environment this process was started with. Landlock refuses it on
 	// Linux. On macOS the kernel withholds it only from a process marked

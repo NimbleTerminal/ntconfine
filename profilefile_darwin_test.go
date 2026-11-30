@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -149,9 +150,9 @@ func tempWriter(t *testing.T) (pol Policy, exe, tmp string) {
 		t.Fatal(err)
 	}
 	t.Setenv("TMPDIR", tmp)
-	saved := sharedProfileDir
-	sharedProfileDir = sync.OnceValues(func() (string, error) { return os.MkdirTemp("", "ntconfine-sbpl-*") })
-	t.Cleanup(func() { sharedProfileDir = saved })
+	saved := fallbackProfileDir
+	fallbackProfileDir = sync.OnceValues(func() (string, error) { return os.MkdirTemp("", "ntconfine-sbpl-*") })
+	t.Cleanup(func() { fallbackProfileDir = saved })
 	pol = DefaultPolicy(exe)
 	pol.WritePaths = []string{tmp}
 	return pol, exe, tmp
@@ -288,5 +289,82 @@ func TestDarwinProfileCacheDoesNotTrustAFileByName(t *testing.T) {
 		if got, err := os.ReadFile(again); err != nil || string(got) != sbpl {
 			t.Errorf("%s: asked for a profile and was given a file holding something else (read error %v):\n%s", name, err, got)
 		}
+	}
+}
+
+// Every host of a user keeps its profiles in one directory, and a profile
+// written for a single worker goes when the worker does: a host that starts
+// and ends many times leaves nothing more behind each time.
+func TestDarwinHostsShareOneProfileDirectory(t *testing.T) {
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", tmp)
+	want := filepath.Join(tmp, fmt.Sprintf("ntconfine-sbpl-%d", os.Geteuid()))
+	for i := range 3 {
+		path, remove, err := writeProfileFile(fmt.Sprintf("; profile %d\n", i), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if filepath.Dir(path) != want {
+			t.Errorf("profile %s is not in %s", path, want)
+		}
+		if st, err := os.Stat(path); err != nil || st.Mode().Perm() != 0o600 {
+			t.Errorf("profile %s: %v, mode %v; want 0600", path, err, st.Mode().Perm())
+		}
+		remove()
+	}
+	if left, err := os.ReadDir(want); err != nil || len(left) != 0 {
+		t.Errorf("%d profiles left in %s (%v); want none", len(left), want, err)
+	}
+	if entries, err := os.ReadDir(tmp); err != nil || len(entries) != 1 {
+		t.Errorf("the temporary directory holds %d entries (%v); want the one profile directory", len(entries), err)
+	}
+}
+
+// The shared directory has a name anyone can predict. If something else is
+// already there, or others can enter it, it is not used.
+func TestDarwinProfileDirectoryThatIsNotOursAloneIsNotUsed(t *testing.T) {
+	for name, occupy := range map[string]func(dir string) error{
+		"a file":                  func(dir string) error { return os.WriteFile(dir, nil, 0o600) },
+		"a directory others open": func(dir string) error { return os.Mkdir(dir, 0o755) },
+		"a symbolic link": func(dir string) error {
+			elsewhere := dir + "-elsewhere"
+			if err := os.Mkdir(elsewhere, 0o700); err != nil {
+				return err
+			}
+			return os.Symlink(elsewhere, dir)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tmp, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("TMPDIR", tmp)
+			saved := fallbackProfileDir
+			fallbackProfileDir = sync.OnceValues(func() (string, error) { return os.MkdirTemp("", "ntconfine-sbpl-*") })
+			t.Cleanup(func() { fallbackProfileDir = saved })
+			taken := filepath.Join(tmp, fmt.Sprintf("ntconfine-sbpl-%d", os.Geteuid()))
+			if err := occupy(taken); err != nil {
+				t.Fatal(err)
+			}
+			path, remove, err := writeProfileFile("; profile\n", true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer remove()
+			dir := filepath.Dir(path)
+			if dir == taken || strings.HasPrefix(dir, taken+"-elsewhere") {
+				t.Fatalf("the profile was written to %s", path)
+			}
+			if !regexp.MustCompile(profileDirPattern).MatchString(dir) {
+				t.Errorf("profile directory %s is not one every profile protects", dir)
+			}
+			if st, err := os.Stat(dir); err != nil || st.Mode().Perm() != 0o700 {
+				t.Errorf("profile directory %s: %v, mode %v; want 0700", dir, err, st.Mode().Perm())
+			}
+		})
 	}
 }

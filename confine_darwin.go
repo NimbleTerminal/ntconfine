@@ -95,7 +95,15 @@ func DefaultLibPaths() []string {
 // dyld is covered by system.sb, so none are required beyond the worker binary.
 func DefaultExecPaths() []string { return nil }
 
-func q(s string) string { return strconv.Quote(s) }
+// q writes s as a string of the profile language, in which only a backslash
+// and a double quote need an escape; every other byte stands for itself.
+// strconv.Quote does not do: it writes a character Go does not count as
+// printable (an ideographic space, a no-break space, the joiner in an emoji
+// name) as \uXXXX, which the profile language does not read, so the rule
+// named another path and granted nothing.
+func q(s string) string { return `"` + sbplEscaper.Replace(s) + `"` }
+
+var sbplEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
 
 func sbplPathFilter(p string) string {
 	if resolved, err := filepath.EvalSymlinks(p); err == nil {
@@ -436,10 +444,32 @@ func proxySocketOutsideWritePaths(pol Policy) error {
 // profileDirPattern matches every directory this package keeps profiles in,
 // wherever the temporary directory is, and everything inside one. Every
 // profile denies writing to what it matches, so each profile file must be
-// created inside such a directory: sharedProfileDir or the stage's.
+// created inside such a directory: userProfileDir or fallbackProfileDir.
 const profileDirPattern = `/ntconfine-sbpl-[^/]+(/|$)`
 
-var sharedProfileDir = sync.OnceValues(func() (string, error) {
+// userProfileDir returns the directory under the temporary directory in
+// which every host and stage of this user keeps its profiles, making it if
+// need be. It is used only if it is a directory of this user's that no one
+// else can enter: in a temporary directory shared with other users, someone
+// else may have made that name first.
+func userProfileDir() (string, bool) {
+	dir := filepath.Join(os.TempDir(), fmt.Sprintf("ntconfine-sbpl-%d", os.Geteuid()))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", false
+	}
+	st, err := os.Lstat(dir)
+	if err != nil || !st.IsDir() || st.Mode().Perm() != 0o700 {
+		return "", false
+	}
+	if raw, ok := st.Sys().(*syscall.Stat_t); !ok || int(raw.Uid) != os.Geteuid() {
+		return "", false
+	}
+	return dir, true
+}
+
+// fallbackProfileDir is a directory of this process's own, made when the
+// user's cannot be used. Nothing removes it.
+var fallbackProfileDir = sync.OnceValues(func() (string, error) {
 	return os.MkdirTemp("", "ntconfine-sbpl-*")
 })
 
@@ -469,38 +499,43 @@ func cachedProfile(dir, sbpl string) (string, error) {
 	return name, nil
 }
 
+// writeProfileFile writes sbpl to a file in a profile directory and returns
+// its path and a function that removes it. An ephemeral profile is a file of
+// its own, for one worker. Any other is named after its contents, shared
+// with every worker under the same policy and left in place.
 func writeProfileFile(sbpl string, ephemeral bool) (string, func(), error) {
-	dir, err := sharedProfileDir()
+	if dir, ok := userProfileDir(); ok {
+		if name, cleanup, err := writeProfileIn(dir, sbpl, ephemeral); err == nil {
+			return name, cleanup, nil
+		}
+	}
+	dir, err := fallbackProfileDir()
 	if err != nil {
 		return "", nil, err
 	}
-	if ephemeral {
-		f, err := os.CreateTemp(dir, "worker-*.sb")
+	return writeProfileIn(dir, sbpl, ephemeral)
+}
+
+func writeProfileIn(dir, sbpl string, ephemeral bool) (string, func(), error) {
+	if !ephemeral {
+		name, err := cachedProfile(dir, sbpl)
 		if err != nil {
 			return "", nil, err
 		}
-		name := f.Name()
-		if err := f.Chmod(0o600); err != nil {
-			_ = f.Close()
-			_ = os.Remove(name)
-			return "", nil, err
-		}
-		if _, err := f.WriteString(sbpl); err != nil {
-			_ = f.Close()
-			_ = os.Remove(name)
-			return "", nil, err
-		}
-		if err := f.Close(); err != nil {
-			_ = os.Remove(name)
-			return "", nil, err
-		}
-		return name, func() { _ = os.Remove(name) }, nil
+		return name, func() {}, nil
 	}
-	name, err := cachedProfile(dir, sbpl)
+	f, err := os.CreateTemp(dir, "worker-*.sb")
 	if err != nil {
 		return "", nil, err
 	}
-	return name, func() {}, nil
+	name := f.Name()
+	_, werr := f.WriteString(sbpl)
+	cerr := f.Close()
+	if err := errors.Join(werr, cerr); err != nil {
+		_ = os.Remove(name)
+		return "", nil, err
+	}
+	return name, func() { _ = os.Remove(name) }, nil
 }
 
 func helperCommand(cfg HelperConfig, workerPath string, ephemeral bool) (*exec.Cmd, func(), error) {
@@ -579,16 +614,6 @@ func keepOnlyContractDescriptors(specFD int) error {
 }
 
 func stageProfilePath(sbpl string) (string, error) {
-	dir := filepath.Join(os.TempDir(), fmt.Sprintf("ntconfine-sbpl-%d", os.Geteuid()))
-	if err := os.MkdirAll(dir, 0o700); err == nil {
-		if st, statErr := os.Lstat(dir); statErr == nil && st.IsDir() && st.Mode().Perm() == 0o700 {
-			if raw, ok := st.Sys().(*syscall.Stat_t); ok && int(raw.Uid) == os.Geteuid() {
-				if name, err := cachedProfile(dir, sbpl); err == nil {
-					return name, nil
-				}
-			}
-		}
-	}
 	profilePath, _, err := writeProfileFile(sbpl, false)
 	return profilePath, err
 }

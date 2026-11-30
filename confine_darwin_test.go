@@ -261,3 +261,55 @@ func TestCameraPolicy(t *testing.T) {
 		t.Fatal("camera policy accepted unsandboxed fallback")
 	}
 }
+
+// A path may hold characters Go does not count as printable: an ideographic
+// space, a no-break space, the joiner in an emoji name. The profile must
+// name such a path as it is, or the rule matches nothing and the worker is
+// refused what its policy grants.
+func TestDarwinPolicyPathsNeedNotBePrintable(t *testing.T) {
+	if !Available() {
+		t.Skip("sandbox-exec unavailable")
+	}
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat := func(pol Policy, file string) (string, error) {
+		cmd, _, err := Command(HelperConfig{Policy: pol, WorkerPath: "/bin/cat", WorkerArgs: []string{file}})
+		if err != nil {
+			t.Fatalf("Command: %v", err)
+		}
+		out, err := cmd.Output()
+		return string(out), err
+	}
+	outside := filepath.Join(base, "outside")
+	if err := os.WriteFile(outside, []byte("outside"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{
+		"plain",
+		"日本　語",                  // ideographic space
+		"no break",              // no-break space
+		"\U0001F468‍\U0001F469", // zero-width joiner
+		"soft­hyphen",
+		`quo"te`,
+		`back\slash`,
+	} {
+		dir := filepath.Join(base, name)
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(dir, "file")
+		if err := os.WriteFile(file, []byte("granted"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		pol := DefaultPolicy("/bin/cat")
+		pol.ReadPaths = append(pol.ReadPaths, dir)
+		if out, err := cat(pol, file); err != nil || out != "granted" {
+			t.Errorf("%q: the worker could not read a file under its read path (%v, read %q)", name, err, out)
+		}
+		if out, err := cat(pol, outside); err == nil {
+			t.Errorf("%q: the worker read a file outside its read path (%q), so this tests nothing", name, out)
+		}
+	}
+}
