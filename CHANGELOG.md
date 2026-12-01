@@ -24,9 +24,7 @@ The versions here are those of the root module. `pkg/confine` is tagged separate
 (`pkg/confine/vX.Y.Z`), and the Rust crate `ntconfine-client` follows the same major and
 minor version.
 
-## Unreleased
-
-Everything since v0.2.0, to be released as v0.3.0.
+## v0.3.0 (2026-12-01)
 
 ### Security
 
