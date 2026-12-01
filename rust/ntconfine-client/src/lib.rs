@@ -227,6 +227,11 @@ fn verify_binary(path: &Path) -> io::Result<std::path::PathBuf> {
 /// path name a file of its own, so each link followed to reach the file is
 /// checked too: the directory that holds it, and every directory above that.
 /// Give the path as configured, not one that has been resolved already.
+///
+/// A caller that resolves the path itself, to run the file, gives what it
+/// resolved to as well, and runs that. A link on the way can be repointed
+/// between two looks at the name (an updater moving "current" to the next
+/// release), and the file that runs must be one this check was given.
 fn check_outside_write_paths(
     write_paths: &[String],
     files: &[std::path::PathBuf],
@@ -1098,12 +1103,18 @@ pub fn start_stage_in(
             "ntconfine: stage_path is required",
         ));
     }
-    // The stage as it was named, not as it resolved: the links on the way to
-    // it are checked too.
+    // The file that will be run, as it resolved just now, and the stage as it
+    // was named, for the links on the way to it. The name is not trusted to
+    // lead to that file still: a link on the way can be repointed at any
+    // moment, and checking only where it leads now would let a stage that no
+    // check has seen run from inside a write path.
     let configured = stage_path.to_path_buf();
     let stage_path = verify_binary(stage_path)?;
     spec.validate()?;
-    check_outside_write_paths(&spec.policy.write_paths, &[configured, host_executable()?])?;
+    check_outside_write_paths(
+        &spec.policy.write_paths,
+        &[stage_path.clone(), configured, host_executable()?],
+    )?;
     hide_environment();
     match dir {
         Some(dir) => match dir.to_str() {
@@ -2194,6 +2205,90 @@ mod tests {
             .err()
             .expect("relative directory");
         assert!(err.to_string().contains("absolute"), "{err}");
+    }
+
+    /// An updater repoints a link on the way to the stage while workers are
+    /// being started. The stage that is run must be one whose own place was
+    /// checked against the policy: resolving the name once to choose the file
+    /// and again to check it lets the link change in between, and a stage
+    /// inside a write path then runs, outside any confinement.
+    #[test]
+    fn a_stage_switched_while_it_is_started_is_never_run_from_a_write_path() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let base = std::env::temp_dir().join(format!("ntc-switched-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        let (outside, inside, links) = (
+            base.join("outside"),
+            base.join("inside"),
+            base.join("links"),
+        );
+        for d in [&outside, &inside, &links] {
+            std::fs::create_dir(d).unwrap();
+        }
+        let ran = base.join("ran");
+        let script = |path: &Path, body: String| {
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let good = outside.join("ntconfine-stage");
+        let bad = inside.join("ntconfine-stage");
+        // The stage that may run reads its spec to the end, as a stage does.
+        script(&good, "#!/bin/sh\ncat <&4 >/dev/null\n".to_string());
+        script(&bad, format!("#!/bin/sh\n: > {}\n", ran.display()));
+        let link = links.join("ntconfine-stage");
+        std::os::unix::fs::symlink(&good, &link).unwrap();
+        let mut pol = Policy::default();
+        pol.write_paths.push(inside.to_str().unwrap().to_string());
+        let spec = StageSpec::new("/bin/true", vec![], pol);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let switcher = {
+            let (stop, link, good, bad) = (stop.clone(), link.clone(), good.clone(), bad.clone());
+            thread::spawn(move || {
+                let next = link.with_extension("next");
+                let mut to_bad = true;
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = std::fs::remove_file(&next);
+                    let target = if to_bad { &bad } else { &good };
+                    if std::os::unix::fs::symlink(target, &next).is_ok() {
+                        let _ = std::fs::rename(&next, &link);
+                    }
+                    to_bad = !to_bad;
+                }
+            })
+        };
+
+        let (mut started, mut refused, mut ran_it) = (0, 0, false);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < until && !ran_it {
+            match start_stage(&link, &spec) {
+                Ok(mut proc) => {
+                    started += 1;
+                    // Until the stage has exited and closed its end.
+                    let _ = (&proc.conn).read_to_end(&mut Vec::new());
+                    let _ = proc.close();
+                }
+                Err(_) => refused += 1,
+            }
+            ran_it = ran.exists();
+        }
+        stop.store(true, Ordering::Relaxed);
+        switcher.join().unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            !ran_it,
+            "start_stage ran the stage inside the write path {} (after {started} starts, {refused} refusals)",
+            inside.display()
+        );
+        assert!(
+            started > 0 && refused > 0,
+            "the link led to one stage throughout ({started} starts, {refused} refusals): nothing was tried"
+        );
     }
 
     #[test]

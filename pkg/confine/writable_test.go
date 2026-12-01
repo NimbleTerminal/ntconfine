@@ -6,10 +6,12 @@
 package confine
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // writableFixture makes dir/bin/stage, an executable file, and an empty
@@ -324,5 +326,86 @@ func TestCheckOutsideWritePathsCoversTheLinksThatLeadToAFile(t *testing.T) {
 		case c.refused != "" && (err == nil || !strings.Contains(err.Error(), c.refused)):
 			t.Errorf("%s: %v, want an error naming %s", c.name, err, c.refused)
 		}
+	}
+}
+
+// An updater repoints a link on the way to the stage while workers are being
+// started. The stage that is run must be one whose own place was checked
+// against the policy: resolving the name once to choose the file and again to
+// check it lets the link change in between, and a stage inside a write path
+// then runs, outside any confinement.
+func TestAStageSwitchedWhileItIsStartedIsNeverRunFromAWritePath(t *testing.T) {
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skip("no /bin/sh here")
+	}
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside, inside, links := filepath.Join(base, "outside"), filepath.Join(base, "inside"), filepath.Join(base, "links")
+	for _, d := range []string{outside, inside, links} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ran := filepath.Join(base, "ran")
+	good := filepath.Join(outside, "ntconfine-stage")
+	bad := filepath.Join(inside, "ntconfine-stage")
+	// The stage that may run reads its spec to the end, as a stage does.
+	if err := os.WriteFile(good, []byte("#!/bin/sh\ncat <&4 >/dev/null\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bad, []byte("#!/bin/sh\n: > "+ran+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(links, "ntconfine-stage")
+	if err := os.Symlink(good, link); err != nil {
+		t.Fatal(err)
+	}
+	spec := StageSpec{
+		Version:    SpecVersion,
+		Policy:     Policy{ExecPaths: []string{"/usr/bin/true"}, WritePaths: []string{inside}},
+		WorkerPath: "/usr/bin/true",
+	}
+
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		next := link + ".next"
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			target := good
+			if i%2 == 1 {
+				target = bad
+			}
+			_ = os.Remove(next)
+			if os.Symlink(target, next) == nil {
+				_ = os.Rename(next, link)
+			}
+		}
+	}()
+	defer func() { close(stop); <-stopped }()
+
+	var started, refused int
+	for until := time.Now().Add(2 * time.Second); time.Now().Before(until); {
+		proc, err := StartStage(link, nil, spec)
+		if err != nil {
+			refused++
+		} else {
+			started++
+			// Until the stage has exited and closed its end.
+			_, _ = io.Copy(io.Discard, proc.Conn)
+			_ = proc.Close()
+		}
+		if _, err := os.Stat(ran); err == nil {
+			t.Fatalf("StartStage ran the stage inside the write path %s (after %d starts, %d refusals)", inside, started, refused)
+		}
+	}
+	if started == 0 || refused == 0 {
+		t.Errorf("the link led to one stage throughout (%d starts, %d refusals): nothing was tried", started, refused)
 	}
 }

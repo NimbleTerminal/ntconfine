@@ -107,7 +107,8 @@ func commandWithMode(cfg HelperConfig, ephemeral bool) (*exec.Cmd, Support, *con
 	// A worker that could rewrite this program, or the stage, would have its
 	// code run unconfined the next time either starts. The stage is checked
 	// here as well as by itself, and before anything runs it: finding out
-	// below whether AllowMetadata works does.
+	// below whether AllowMetadata works does. It is chosen once, and that
+	// one is what the probe and the launch run.
 	host, err := os.Executable()
 	if err != nil {
 		return nil, Support{}, nil, nil, fmt.Errorf("ntconfine: find this program's executable: %w", err)
@@ -115,13 +116,14 @@ func commandWithMode(cfg HelperConfig, ephemeral bool) (*exec.Cmd, Support, *con
 	if err := cfg.Policy.CheckOutsideWritePaths(host); err != nil {
 		return nil, Support{}, nil, nil, err
 	}
+	var stagePath string
 	if sup.Available {
-		if err := stageOutsideWritePaths(cfg); err != nil {
+		if stagePath, err = stageSelected(cfg); err != nil {
 			return nil, Support{}, nil, nil, err
 		}
 	}
 	if cfg.Policy.AllowMetadata && sup.Available {
-		if err := probeMetadata(cfg); err != nil {
+		if err := probeMetadata(cfg, stagePath); err != nil {
 			return nil, Support{}, nil, nil, err
 		}
 	}
@@ -145,7 +147,7 @@ func commandWithMode(cfg HelperConfig, ephemeral bool) (*exec.Cmd, Support, *con
 		cleanup func()
 	)
 	if enforced {
-		cmd, cleanup, err = helperCommand(cfg, workerPath, ephemeral)
+		cmd, cleanup, err = helperCommand(cfg, stagePath, workerPath, ephemeral)
 		if err != nil {
 			return nil, Support{}, nil, nil, err
 		}

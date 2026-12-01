@@ -683,3 +683,105 @@ func TestMetadataAvailableRefusesBeforeItRunsTheStage(t *testing.T) {
 		t.Errorf("MetadataAvailable for a stage already asked about: %v, want the policy refused", err)
 	}
 }
+
+// An updater repoints a link (a "current" directory) while the host starts
+// workers. The stage that runs must be one whose own place the policy was
+// checked against: checking what the name leads to at one moment and running
+// what it leads to at the next lets the link change in between, and a stage
+// inside a write path then starts, outside any confinement. So whichever stage
+// the name leads to, a start either is refused or runs the one that was
+// checked, and the probe for AllowMetadata runs no other.
+func TestAStageSwitchedWhileItIsChosenIsNeverRunFromAWritePath(t *testing.T) {
+	exe, _ := os.Executable()
+	if !Available() {
+		t.Skip("no sandbox here")
+	}
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skip("no /bin/sh here")
+	}
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside, inside, links := filepath.Join(base, "outside"), filepath.Join(base, "inside"), filepath.Join(base, "links")
+	for _, d := range []string{outside, inside, links} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ran := filepath.Join(base, "ran")
+	good := filepath.Join(outside, "ntconfine-stage")
+	bad := filepath.Join(inside, "ntconfine-stage")
+	if err := os.WriteFile(good, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bad, []byte("#!/bin/sh\n: > "+ran+"\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(links, "ntconfine-stage")
+	if err := os.Symlink(good, link); err != nil {
+		t.Fatal(err)
+	}
+	pol := DefaultPolicy(exe)
+	pol.WritePaths = []string{inside}
+	cfg := HelperConfig{Policy: pol, WorkerPath: exe, StagePath: link}
+
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		next := link + ".next"
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			target := good
+			if i%2 == 1 {
+				target = bad
+			}
+			_ = os.Remove(next)
+			if os.Symlink(target, next) == nil {
+				_ = os.Rename(next, link)
+			}
+		}
+	}()
+	defer func() { close(stop); <-stopped }()
+
+	t.Run("Command", func(t *testing.T) {
+		var started, refused int
+		for until := time.Now().Add(2 * time.Second); time.Now().Before(until); {
+			cmd, _, err := Command(cfg)
+			if err != nil {
+				refused++
+				continue
+			}
+			started++
+			for _, f := range cmd.ExtraFiles {
+				_ = f.Close()
+			}
+			if cmd.Path != good {
+				t.Fatalf("Command would run %s, a stage inside the write path %s", cmd.Path, inside)
+			}
+		}
+		if started == 0 || refused == 0 {
+			t.Errorf("the link led to one stage throughout (%d starts, %d refusals): nothing was tried", started, refused)
+		}
+	})
+	t.Run("MetadataAvailable", func(t *testing.T) {
+		var yes, no int
+		for until := time.Now().Add(2 * time.Second); time.Now().Before(until); {
+			if err := MetadataAvailable(cfg); err != nil {
+				no++
+			} else {
+				yes++
+			}
+			if _, err := os.Stat(ran); err == nil {
+				t.Fatalf("MetadataAvailable ran the stage inside the write path %s", inside)
+			}
+		}
+		if yes == 0 || no == 0 {
+			t.Errorf("the link led to one stage throughout (%d yes, %d no): nothing was tried", yes, no)
+		}
+	})
+}

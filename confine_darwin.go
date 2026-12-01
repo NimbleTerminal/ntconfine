@@ -539,13 +539,13 @@ func writeProfileIn(dir, sbpl string, ephemeral bool) (string, func(), error) {
 }
 
 // probeMetadata is MetadataAvailable: nothing is run to find out on macOS.
-func probeMetadata(cfg HelperConfig) error { return MetadataAvailable(cfg) }
+func probeMetadata(cfg HelperConfig, _ string) error { return MetadataAvailable(cfg) }
 
-// stageOutsideWritePaths has nothing to check: StartHelper and Command start
+// stageSelected has nothing to choose or check: StartHelper and Command start
 // sandbox-exec themselves on macOS, with no stage between.
-func stageOutsideWritePaths(HelperConfig) error { return nil }
+func stageSelected(HelperConfig) (string, error) { return "", nil }
 
-func helperCommand(cfg HelperConfig, workerPath string, ephemeral bool) (*exec.Cmd, func(), error) {
+func helperCommand(cfg HelperConfig, _, workerPath string, ephemeral bool) (*exec.Cmd, func(), error) {
 	pol := cfg.Policy
 	if !slices.Contains(pol.ExecPaths, workerPath) {
 		pol.ExecPaths = append(slices.Clone(pol.ExecPaths), workerPath)

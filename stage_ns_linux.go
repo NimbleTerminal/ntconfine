@@ -714,22 +714,17 @@ func MetadataAvailable(cfg HelperConfig) error {
 	if !Available() {
 		return ErrUnavailable
 	}
-	if err := stageOutsideWritePaths(cfg); err != nil {
-		return err
-	}
-	return probeMetadata(cfg)
-}
-
-// probeMetadata is MetadataAvailable for a caller that has already checked
-// cfg's policy against the stage (stageOutsideWritePaths).
-func probeMetadata(cfg HelperConfig) error {
-	if !Available() {
-		return ErrUnavailable
-	}
-	stagePath, err := stageVerified(cfg)
+	stagePath, err := stageSelected(cfg)
 	if err != nil {
 		return err
 	}
+	return probeMetadata(cfg, stagePath)
+}
+
+// probeMetadata is MetadataAvailable for a caller that has chosen cfg's stage
+// already (stageSelected): stagePath is the one it was given, and the one
+// that is run.
+func probeMetadata(cfg HelperConfig, stagePath string) error {
 	if stageIsSelf(stagePath) && cgoLinked() {
 		return ErrCgoStage
 	}

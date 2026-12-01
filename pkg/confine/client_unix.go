@@ -108,9 +108,12 @@ func StartStageIn(stagePath string, stageArgs []string, dir string, spec StageSp
 	if err != nil {
 		return nil, fmt.Errorf("ntconfine: find this program's executable: %w", err)
 	}
-	// The stage as it was named, not as it resolved: the links on the way
-	// to it are checked too.
-	if err := spec.Policy.CheckOutsideWritePaths(stagePath, host); err != nil {
+	// The file that will be run, as it resolved just now, and the stage as
+	// it was named, for the links on the way to it. The name is not trusted
+	// to lead to that file still: a link on the way can be repointed at any
+	// moment, and checking only where it leads now would let a stage that no
+	// check has seen run from inside a write path.
+	if err := spec.Policy.CheckOutsideWritePaths(stage, stagePath, host); err != nil {
 		return nil, err
 	}
 	specB64, err := EncodeStageSpec(spec)

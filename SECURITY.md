@@ -145,9 +145,21 @@ executables:
      configured with. Before, they resolved it first, and a policy whose
      write path held the link and not its target started a worker
      (`TestStartRefusesAPolicyThatCouldRepointTheStage`, macOS 27.2 and
-     Linux 7.0.14, 2026-12-01). The stage, checking itself, knows only its
-     resolved path: **a host in another language, which has no client to do
-     this, must keep the links to its stage out of `WritePaths` itself.**
+     Linux 7.0.14, 2026-12-01). A link can also be repointed while a worker
+     is being started, by an updater moving `current` to the next release.
+     So the clients resolve the name once, check the file it resolved to as
+     well as the name, and run that file: before, the name was resolved
+     once to check it and again to run it, and when the link changed in
+     between, a stage inside a write path was run, by the launch and by
+     the probe for `AllowMetadata`
+     (`TestAStageSwitchedWhileItIsChosenIsNeverRunFromAWritePath`,
+     `TestAStageSwitchedWhileItIsStartedIsNeverRunFromAWritePath`, and the
+     Rust client's test of the same name; each switches the link in a loop
+     while it starts workers, for two seconds; Linux 7.0.14, and macOS 27.2
+     for the Go client in `pkg/confine`, 2026-12-01). The stage, checking
+     itself, knows only its resolved path: **a host in another language,
+     which has no client to do this, must keep the links to its stage out
+     of `WritePaths` itself.**
      A host that names no stage uses the one beside its own executable, and
      that name is checked link by link in the same way; resolving it first
      once lost them (`TestTheStageBesideTheHostIsCheckedByItsLinksToo`).

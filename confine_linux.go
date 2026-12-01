@@ -371,17 +371,31 @@ func stageIsSelf(stagePath string) bool {
 	return errA == nil && errB == nil && os.SameFile(a, b)
 }
 
-// stageOutsideWritePaths refuses a policy under which the worker could change
-// the stage a host starts its workers through: the stage runs before any
-// confinement, so whoever rewrote it, or repointed a symbolic link that leads
-// to it, would control every later worker. The path is checked as the host
-// configured it, links and all.
-func stageOutsideWritePaths(cfg HelperConfig) error {
+// stageSelected returns the stage a host starts cfg's workers through: the
+// file to run, resolved and checked by VerifyBinary. It refuses a policy under
+// which the worker could change that file, or repoint a symbolic link on the
+// way to it: the stage runs before any confinement, so whoever did either
+// would control every later worker.
+//
+// The name is resolved once, here, and what it resolved to is both checked
+// and returned. A caller runs the path it is given and does not resolve the
+// name again: a link on the way can be repointed at any moment (an updater
+// moving "current" to the next release), and a second look could find a
+// stage that no check has seen, inside a write path. The name is checked
+// besides, for the links it leads through as they are now.
+func stageSelected(cfg HelperConfig) (string, error) {
 	named, err := stageNamed(cfg)
 	if err != nil {
-		return err
+		return "", err
 	}
-	return cfg.Policy.CheckOutsideWritePaths(named)
+	stage, err := VerifyBinary(named)
+	if err != nil {
+		return "", err
+	}
+	if err := cfg.Policy.CheckOutsideWritePaths(stage, named); err != nil {
+		return "", err
+	}
+	return stage, nil
 }
 
 // stageNamed returns the stage as the host names it, unresolved: the path it
@@ -394,21 +408,9 @@ func stageNamed(cfg HelperConfig) (string, error) {
 	return siblingPath(DefaultStageBinary)
 }
 
-// stageVerified returns the stage resolved and checked by VerifyBinary: the
-// file to run.
-func stageVerified(cfg HelperConfig) (string, error) {
-	named, err := stageNamed(cfg)
-	if err != nil {
-		return "", err
-	}
-	return VerifyBinary(named)
-}
-
-func helperCommand(cfg HelperConfig, workerPath string, ephemeral bool) (*exec.Cmd, func(), error) {
-	stagePath, err := stageVerified(cfg)
-	if err != nil {
-		return nil, nil, err
-	}
+// helperCommand builds the command that starts workerPath through stagePath,
+// the stage stageSelected chose for cfg.
+func helperCommand(cfg HelperConfig, stagePath, workerPath string, ephemeral bool) (*exec.Cmd, func(), error) {
 	// A host that re-executes itself as the stage can tell now that the stage
 	// would refuse to run. Reporting it here names the cause; otherwise the
 	// caller sees only its connection to the worker close.
