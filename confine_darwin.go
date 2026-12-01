@@ -538,6 +538,9 @@ func writeProfileIn(dir, sbpl string, ephemeral bool) (string, func(), error) {
 	return name, func() { _ = os.Remove(name) }, nil
 }
 
+// probeMetadata is MetadataAvailable: nothing is run to find out on macOS.
+func probeMetadata(cfg HelperConfig) error { return MetadataAvailable(cfg) }
+
 // stageOutsideWritePaths has nothing to check: StartHelper and Command start
 // sandbox-exec themselves on macOS, with no stage between.
 func stageOutsideWritePaths(HelperConfig) error { return nil }

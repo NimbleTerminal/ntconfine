@@ -189,6 +189,18 @@ func (h *Helper) Close() error {
 // current executable (after resolving symlinks on os.Executable()), and verifies
 // its ownership and permissions with VerifyBinary. It never searches $PATH.
 func ResolveSibling(name string) (string, error) {
+	candidate, err := siblingPath(name)
+	if err != nil {
+		return "", err
+	}
+	return VerifyBinary(candidate)
+}
+
+// siblingPath returns the path of the binary with that bare name beside the
+// current executable, without resolving it: the name may itself be a
+// symbolic link, and whoever checks what a worker could do to the binary
+// needs the links that lead to it (Policy.CheckOutsideWritePaths).
+func siblingPath(name string) (string, error) {
 	if name == "" || name != filepath.Base(name) || strings.ContainsAny(name, `/\`) || name == "." || name == ".." {
 		return "", fmt.Errorf("ntconfine: invalid sibling binary name %q", name)
 	}
@@ -202,8 +214,7 @@ func ResolveSibling(name string) (string, error) {
 	if exe, err = filepath.EvalSymlinks(exe); err != nil {
 		return "", err
 	}
-	candidate := filepath.Join(filepath.Dir(exe), name)
-	return VerifyBinary(candidate)
+	return filepath.Join(filepath.Dir(exe), name), nil
 }
 
 // VerifyBinary resolves symlinks on path and checks that it is a regular

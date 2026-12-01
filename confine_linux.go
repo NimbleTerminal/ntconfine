@@ -377,24 +377,35 @@ func stageIsSelf(stagePath string) bool {
 // to it, would control every later worker. The path is checked as the host
 // configured it, links and all.
 func stageOutsideWritePaths(cfg HelperConfig) error {
-	stagePath := cfg.StagePath
-	if stagePath == "" {
-		var err error
-		if stagePath, err = ResolveSibling(DefaultStageBinary); err != nil {
-			return err
-		}
+	named, err := stageNamed(cfg)
+	if err != nil {
+		return err
 	}
-	return cfg.Policy.CheckOutsideWritePaths(stagePath)
+	return cfg.Policy.CheckOutsideWritePaths(named)
+}
+
+// stageNamed returns the stage as the host names it, unresolved: the path it
+// configured, or the stage beside this program. That name may be a symbolic
+// link, and the first of several.
+func stageNamed(cfg HelperConfig) (string, error) {
+	if cfg.StagePath != "" {
+		return cfg.StagePath, nil
+	}
+	return siblingPath(DefaultStageBinary)
+}
+
+// stageVerified returns the stage resolved and checked by VerifyBinary: the
+// file to run.
+func stageVerified(cfg HelperConfig) (string, error) {
+	named, err := stageNamed(cfg)
+	if err != nil {
+		return "", err
+	}
+	return VerifyBinary(named)
 }
 
 func helperCommand(cfg HelperConfig, workerPath string, ephemeral bool) (*exec.Cmd, func(), error) {
-	stagePath := cfg.StagePath
-	var err error
-	if stagePath == "" {
-		stagePath, err = ResolveSibling(DefaultStageBinary)
-	} else {
-		stagePath, err = VerifyBinary(stagePath)
-	}
+	stagePath, err := stageVerified(cfg)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -121,7 +121,7 @@ func commandWithMode(cfg HelperConfig, ephemeral bool) (*exec.Cmd, Support, *con
 		}
 	}
 	if cfg.Policy.AllowMetadata && sup.Available {
-		if err := MetadataAvailable(cfg); err != nil {
+		if err := probeMetadata(cfg); err != nil {
 			return nil, Support{}, nil, nil, err
 		}
 	}

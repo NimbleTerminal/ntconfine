@@ -116,7 +116,10 @@ minor version.
   a file of another user that only root's override of file permissions allowed.
 - **A policy whose `WritePaths` reach the stage binary or the host's executable is
   refused**: the binary itself, or any directory above it, whatever it is called, and
-  likewise each symbolic link on the path the binary is named by. So is a
+  likewise each symbolic link on the path the stage is named by, whether configured or
+  found beside the host. The host is checked as the system reports its executable, which
+  on Linux is the file with every link already resolved: a link the host is *started*
+  through is not known to the library (see "Known and not closed"). So is a
   policy with a write path that holds another hard link to one of those binaries, when the
   binary is yours; a link anywhere else, such as the one `cargo build` leaves, is not
   counted. A binary that is no longer there, such as that of a host whose updater removed
@@ -208,6 +211,11 @@ Each is described in `SECURITY.md`, in section 1 unless another section is named
 - **Linux: a worker can lower the priority, CPU placement and scheduling class of another
   process of its user**, unless the host runs as root. It can slow them, not kill or read
   them.
+- **A symbolic link the host is started through is not checked.** A service manager or a
+  `bin` directory may start the host by a link, and whoever replaces that link chooses
+  what runs as the host next time. The library sees only the host's executable as the
+  system reports it, resolved on Linux. Keep such links, and the directories above them,
+  out of every `WritePaths` (`SECURITY.md` section 2).
 - **Linux before 6.12: a process the worker started can signal whatever process is given
   the worker's process ID after the worker has gone.** Without Landlock's signal scope the
   filter lets a signal through by that number alone, and every process the worker starts

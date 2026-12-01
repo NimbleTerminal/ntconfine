@@ -705,17 +705,28 @@ var metadataProbeTimeout = 10 * time.Second
 // so it costs one run of the stage each time: what stopped it (an AppArmor
 // profile, a sysctl) can be put right while the host runs. StartHelper and
 // Command call it for a policy that sets AllowMetadata.
+//
+// If cfg's policy would let a worker change the stage, the stage is not run
+// and the error is the one StartHelper gives for that policy
+// (Policy.CheckOutsideWritePaths), which does not wrap ErrUnavailable. That
+// is asked every time, whatever an earlier call remembers.
 func MetadataAvailable(cfg HelperConfig) error {
 	if !Available() {
 		return ErrUnavailable
 	}
-	stagePath := cfg.StagePath
-	var err error
-	if stagePath == "" {
-		stagePath, err = ResolveSibling(DefaultStageBinary)
-	} else {
-		stagePath, err = VerifyBinary(stagePath)
+	if err := stageOutsideWritePaths(cfg); err != nil {
+		return err
 	}
+	return probeMetadata(cfg)
+}
+
+// probeMetadata is MetadataAvailable for a caller that has already checked
+// cfg's policy against the stage (stageOutsideWritePaths).
+func probeMetadata(cfg HelperConfig) error {
+	if !Available() {
+		return ErrUnavailable
+	}
+	stagePath, err := stageVerified(cfg)
 	if err != nil {
 		return err
 	}

@@ -148,8 +148,22 @@ executables:
      Linux 7.0.14, 2026-12-01). The stage, checking itself, knows only its
      resolved path: **a host in another language, which has no client to do
      this, must keep the links to its stage out of `WritePaths` itself.**
-     The policy is refused before the stage is run for any purpose
-     (`TestTheStageIsNotRunBeforeItsWritePathsAreChecked`).
+     A host that names no stage uses the one beside its own executable, and
+     that name is checked link by link in the same way; resolving it first
+     once lost them (`TestTheStageBesideTheHostIsCheckedByItsLinksToo`).
+     The policy is refused before the stage is run for any purpose, by
+     `StartHelper` and `Command` and by `MetadataAvailable` called directly,
+     whatever an earlier call remembers
+     (`TestTheStageIsNotRunBeforeItsWritePathsAreChecked`,
+     `TestMetadataAvailableRefusesBeforeItRunsTheStage`).
+   - **The links a host is started through are not checked, and cannot be.**
+     The host is checked as the system reports its executable. On Linux
+     that is the file itself, every link resolved; the name a service
+     manager, a shell or a `bin` directory started it by is gone. A worker
+     that can replace a link on that path chooses what runs as the host the
+     next time. No client knows that path, so the deployment must keep
+     such links, and every directory above them, out of `WritePaths`. Not
+     closed.
    - A binary that is no longer there, as when an updater has removed the
      version a running host was started from, has nothing to rewrite. A
      worker that can write where it was can put a file back, which the

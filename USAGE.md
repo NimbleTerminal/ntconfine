@@ -284,7 +284,9 @@ if sup := ntconfine.Probe(); !sup.ProxySocket || !sup.GPU || !sup.Signals {
 	// enforced here is refused, never run with less.
 }
 // AllowMetadata can only be checked by running the stage once:
-// ntconfine.MetadataAvailable(cfg) returns nil, or the reason.
+// ntconfine.MetadataAvailable(cfg) returns nil, or the reason. Given the
+// policy you mean to use, it first refuses one that would let the worker
+// change the stage, as StartHelper will, and does not run the stage then.
 helper, err := ntconfine.StartHelper(ntconfine.HelperConfig{
 	Policy:     pol,
 	WorkerPath: workerBin,
@@ -319,7 +321,10 @@ Things to know before relying on them:
   `target/debug/deps`). A symbolic link on the way to the binary counts as the binary
   does: if `StagePath` is `/opt/app/current/ntconfine-stage` and `current` is a link, a
   write path that holds `current` is refused, since whoever replaces the link chooses the
-  stage. Pass `StagePath` as you configure it, not resolved. Install binaries, and the
+  stage. Pass `StagePath` as you configure it, not resolved. The same is not done for
+  the name your host is started by: the library sees only the host's resolved
+  executable, so if a service unit or a `bin` directory starts the host through a link,
+  keeping that link out of every `WritePaths` is up to you. Install binaries, and the
   links to them, outside the directories a worker may write; in the single-binary
   pattern, that means outside the worker's scratch directory (`SECURITY.md` section 2).
 - **The proxy socket must not be under a `WritePaths` entry**, must exist before the worker

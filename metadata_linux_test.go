@@ -593,3 +593,93 @@ func TestTheStageIsNotRunBeforeItsWritePathsAreChecked(t *testing.T) {
 		t.Error("the stage was run before the policy was refused")
 	}
 }
+
+// A host that names no stage uses the one beside its own executable. That
+// name can itself be a symbolic link, leading through others: a link beside
+// the host to a link in some other directory to the stage. Resolving the
+// sibling before the check lost those links, and a policy whose write path
+// held one of them was accepted.
+func TestTheStageBesideTheHostIsCheckedByItsLinksToo(t *testing.T) {
+	exe, _ := os.Executable()
+	if !Available() {
+		t.Skip("no sandbox here")
+	}
+	resolved, err := filepath.EvalSymlinks(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sibling := filepath.Join(filepath.Dir(resolved), DefaultStageBinary)
+	if _, err := os.Lstat(sibling); err == nil {
+		t.Skipf("%s exists already", sibling)
+	}
+	links, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	middle := filepath.Join(links, "stage")
+	if err := os.Symlink(resolved, middle); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(middle, sibling); err != nil {
+		t.Skipf("cannot put a stage beside this program: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Remove(sibling) })
+	pol := DefaultPolicy(exe)
+	pol.WritePaths = []string{links}
+	want := "would let the worker replace the symbolic link " + middle
+	h, err := StartHelper(HelperConfig{Policy: pol, WorkerPath: exe, WorkerArgs: []string{sleepMarker}})
+	if err == nil || !strings.Contains(err.Error(), want) {
+		if err == nil {
+			_ = h.Close()
+		}
+		t.Errorf("StartHelper with the stage beside the host: %v, want %q", err, want)
+	}
+	if err := MetadataAvailable(HelperConfig{Policy: pol}); err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("MetadataAvailable with the stage beside the host: %v, want %q", err, want)
+	}
+}
+
+// MetadataAvailable runs the stage to find out. A host may call it itself,
+// before StartHelper, with the configuration it means to use. If that policy
+// would let a worker change the stage, the answer is the refusal StartHelper
+// will give, and the stage is not run: not the first time, and not from what
+// an earlier call remembers.
+func TestMetadataAvailableRefusesBeforeItRunsTheStage(t *testing.T) {
+	exe, _ := os.Executable()
+	if !Available() {
+		t.Skip("no sandbox here")
+	}
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skip("no /bin/sh here")
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ran := filepath.Join(dir, "ran")
+	stage := filepath.Join(dir, "ntconfine-stage")
+	if err := os.WriteFile(stage, []byte("#!/bin/sh\n: > "+ran+"\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pol := DefaultPolicy(exe)
+	pol.WritePaths = []string{dir}
+	err = MetadataAvailable(HelperConfig{Policy: pol, StagePath: stage})
+	if err == nil || !strings.Contains(err.Error(), "would let the worker change "+stage) {
+		t.Errorf("MetadataAvailable: %v, want the policy refused for what it lets the worker do to the stage", err)
+	}
+	if _, err := os.Stat(ran); err == nil {
+		t.Error("the stage was run before the policy was refused")
+	}
+
+	// A stage that has answered yes is remembered. The policy is still asked.
+	real, err := filepath.EvalSymlinks(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = MetadataAvailable(HelperConfig{StagePath: real})
+	pol.WritePaths = []string{filepath.Dir(real)}
+	err = MetadataAvailable(HelperConfig{Policy: pol, StagePath: real})
+	if err == nil || !strings.Contains(err.Error(), "would let the worker change "+real) {
+		t.Errorf("MetadataAvailable for a stage already asked about: %v, want the policy refused", err)
+	}
+}
