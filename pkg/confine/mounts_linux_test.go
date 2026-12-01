@@ -17,18 +17,22 @@ import (
 // one of its directories mounted again at /opt/app, one of its files at
 // /run/host, a name with a space in it, a mount that covers another, and a
 // mount hidden by a later one over its parent.
-const testMountInfo = `22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw
-30 22 8:2 / /data rw,relatime shared:2 - ext4 /dev/sdb1 rw
-31 22 8:2 /app/bin /opt/app rw,relatime shared:2 - ext4 /dev/sdb1 rw
-32 22 8:2 /app/bin/host /run/host rw,relatime shared:2 - ext4 /dev/sdb1 rw
-33 22 8:2 /my\040files /mnt/my\040files rw,relatime shared:2 - ext4 /dev/sdb1 rw
-34 22 8:3 / /covered rw,relatime - ext4 /dev/sdc1 rw
-35 22 8:4 /sub /covered rw,relatime - ext4 /dev/sdd1 rw
-36 22 8:4 / /whole rw,relatime - ext4 /dev/sdd1 rw
-40 22 8:5 / /mnt/a/b rw,relatime - tmpfs tmpfs rw
-41 22 8:6 / /mnt/a rw,relatime - tmpfs tmpfs rw
-42 22 8:6 / /srv/w/y rw,relatime - tmpfs tmpfs rw
-`
+const testMountInfo = "" +
+	"22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n" +
+	"30 22 8:2 / /data rw,relatime shared:2 - ext4 /dev/sdb1 rw\n" +
+	"31 22 8:2 /app/bin /opt/app rw,relatime shared:2 - ext4 /dev/sdb1 rw\n" +
+	"32 22 8:2 /app/bin/host /run/host rw,relatime shared:2 - ext4 /dev/sdb1 rw\n" +
+	"33 22 8:2 /my\\040files /mnt/my\\040files rw,relatime shared:2 - ext4 /dev/sdb1 rw\n" +
+	"34 22 8:3 / /covered rw,relatime - ext4 /dev/sdc1 rw\n" +
+	"35 22 8:4 /sub /covered rw,relatime - ext4 /dev/sdd1 rw\n" +
+	"36 22 8:4 / /whole rw,relatime - ext4 /dev/sdd1 rw\n" +
+	"40 22 8:5 / /mnt/a/b rw,relatime - tmpfs tmpfs rw\n" +
+	"41 22 8:6 / /mnt/a rw,relatime - tmpfs tmpfs rw\n" +
+	"42 22 8:6 / /srv/w/y rw,relatime - tmpfs tmpfs rw\n" +
+	"50 22 8:7 /no\u00a0break /mnt/no\u00a0break rw,relatime - ext4 /dev/sde1 rw\n" +
+	"51 22 8:7 / /vol rw,relatime - ext4 /dev/sde1 rw\n" +
+	"52 22 8:8 / /mnt/form\ffeed\rreturn rw,relatime - ext4 /dev/sdf1 rw\n" +
+	"53 22 8:8 /x /again rw,relatime - ext4 /dev/sdf1 rw\n"
 
 // A file is reachable at every place its filesystem is mounted, whole or in
 // part. otherNames gives those places, so that a write path covering any of
@@ -51,6 +55,11 @@ func TestOtherNamesFollowsTheMountTable(t *testing.T) {
 		{"a name with a space", 33, "/mnt/my files/x", []string{"/data/my files/x"}},
 		{"under a mount that covers another", 35, "/covered/x", []string{"/whole/sub/x"}},
 		{"in the mount over a hidden mount's parent", 41, "/mnt/a/b/host", []string{"/srv/w/y/b/host"}},
+		// The kernel writes a space, a tab, a newline and a backslash as
+		// escapes and separates fields with a space. Any other white space
+		// in a name is part of the name.
+		{"a mount point with a no-break space", 50, "/mnt/no\u00a0break/host", []string{"/vol/no\u00a0break/host"}},
+		{"a mount point with a form feed and a carriage return", 52, "/mnt/form\ffeed\rreturn/x/host", []string{"/again/host"}},
 	} {
 		got, placed := otherNames(ms, c.mount, c.path)
 		slices.Sort(got)

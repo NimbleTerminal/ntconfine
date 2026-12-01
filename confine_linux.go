@@ -371,6 +371,22 @@ func stageIsSelf(stagePath string) bool {
 	return errA == nil && errB == nil && os.SameFile(a, b)
 }
 
+// stageOutsideWritePaths refuses a policy under which the worker could change
+// the stage a host starts its workers through: the stage runs before any
+// confinement, so whoever rewrote it, or repointed a symbolic link that leads
+// to it, would control every later worker. The path is checked as the host
+// configured it, links and all.
+func stageOutsideWritePaths(cfg HelperConfig) error {
+	stagePath := cfg.StagePath
+	if stagePath == "" {
+		var err error
+		if stagePath, err = ResolveSibling(DefaultStageBinary); err != nil {
+			return err
+		}
+	}
+	return cfg.Policy.CheckOutsideWritePaths(stagePath)
+}
+
 func helperCommand(cfg HelperConfig, workerPath string, ephemeral bool) (*exec.Cmd, func(), error) {
 	stagePath := cfg.StagePath
 	var err error
@@ -380,11 +396,6 @@ func helperCommand(cfg HelperConfig, workerPath string, ephemeral bool) (*exec.C
 		stagePath, err = VerifyBinary(stagePath)
 	}
 	if err != nil {
-		return nil, nil, err
-	}
-	// The stage runs before any confinement: a worker that could rewrite it
-	// would control the next worker started through it.
-	if err := cfg.Policy.CheckOutsideWritePaths(stagePath); err != nil {
 		return nil, nil, err
 	}
 	// A host that re-executes itself as the stage can tell now that the stage

@@ -363,12 +363,15 @@ func buildSeccompProgram(goarch string, arch, selfPID uint32, opt filterOptions)
 	// A process may change its own resource limits (pid 0, which is how the
 	// C library and Go ask) and nobody else's. Landlock does not mediate
 	// prlimit64, and the kernel allows it on any process of the same user:
-	// lowering another process's CPU limit kills it.
+	// lowering another process's CPU limit kills it. Only 0 is let through,
+	// not the worker's own process ID: the filter is inherited by every
+	// process the worker starts, and one that outlives the worker would hold
+	// a number the kernel can give to another process.
 	nr, err = need("prlimit64")
 	if err != nil {
 		return nil, err
 	}
-	argBlocks = append(argBlocks, argValueFilter(uint32(nr), seccompOffArg0Lo, []uint32{0, selfPID}, seccompRetAllow, eperm)...)
+	argBlocks = append(argBlocks, argValueFilter(uint32(nr), seccompOffArg0Lo, []uint32{0}, seccompRetAllow, eperm)...)
 	ioctls := slices.Clone(deniedIoctls)
 	if !opt.signalScope {
 		nr, err = need("fcntl")

@@ -44,7 +44,7 @@ minor version.
 - **Linux: a worker cannot change another process's resource limits.** Under any policy,
   the default included, a worker could lower the limits of any process of its user, the
   host included; a CPU limit of one second kills a process. `prlimit64` is now allowed
-  only on the worker itself. Affects every release since v0.1.0.
+  only on the calling process, named as process `0`. Affects every release since v0.1.0.
 - **Linux: a worker cannot use System V IPC.** Shared memory, semaphores and message queues
   are found by number and allowed by user alone, and Landlock does not mediate them: a
   worker could read and overwrite the shared memory of any process of its user. Affects
@@ -91,6 +91,9 @@ minor version.
   refused**, under every policy except one that grants the GPU.
 - **Linux: a worker that uses System V IPC or a POSIX message queue is refused**, under
   every policy.
+- **Linux: a worker that calls `prlimit64` with a process ID is refused**, its own
+  included. `getrlimit`, `setrlimit` and `prlimit` with `0` work as before; a program that
+  passes `getpid()` must pass `0`.
 - **Linux: a worker that calls `setxattrat`, `removexattrat` or `file_setattr` is
   refused**, as its older forms always were. With `Policy.AllowMetadata` the two
   extended-attribute calls work inside `WritePaths`.
@@ -112,7 +115,8 @@ minor version.
 - **Linux: a root host's worker can no longer use root's capabilities**, for example to read
   a file of another user that only root's override of file permissions allowed.
 - **A policy whose `WritePaths` reach the stage binary or the host's executable is
-  refused**: the binary itself, or any directory above it, whatever it is called. So is a
+  refused**: the binary itself, or any directory above it, whatever it is called, and
+  likewise each symbolic link on the path the binary is named by. So is a
   policy with a write path that holds another hard link to one of those binaries, when the
   binary is yours; a link anywhere else, such as the one `cargo build` leaves, is not
   counted. A binary that is no longer there, such as that of a host whose updater removed
@@ -204,6 +208,10 @@ Each is described in `SECURITY.md`, in section 1 unless another section is named
 - **Linux: a worker can lower the priority, CPU placement and scheduling class of another
   process of its user**, unless the host runs as root. It can slow them, not kill or read
   them.
+- **Linux before 6.12: a process the worker started can signal whatever process is given
+  the worker's process ID after the worker has gone.** Without Landlock's signal scope the
+  filter lets a signal through by that number alone, and every process the worker starts
+  inherits the filter. From Linux 6.12 the scope refuses it.
 - **Linux: a process the worker starts can leave its process group and outlive
   `Helper.Close`**, still confined but keeping the worker's write paths and proxy socket.
 - **Linux: a worker can read the metadata and extended attributes of any path, and watch a

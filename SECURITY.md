@@ -43,6 +43,15 @@ one user is mediated neither by Landlock nor by the filter. These are known and 
   without breaking ordinary programs, which address their own threads the same way, by an
   ID the filter cannot tell from another process's. Where the host runs as root the kernel
   refuses it, because the worker then holds fewer capabilities than root's processes.
+- **Linux, where the kernel has no Landlock signal scope: a signal to the worker's
+  process ID after the worker has gone.** There the filter is what keeps a worker's
+  signals to itself, and it knows the worker by its process ID (the generated region of
+  section 3 says for which kernels and calls). Every process the worker starts inherits
+  that filter. One that outlives the worker can signal whatever process the kernel gives
+  that number to next, if it is the user's. The filter has no way to name "the caller",
+  and refusing the calls outright would stop a program signalling its own threads. Where
+  the scope exists it refuses such a signal whatever the number. From how the filter
+  works; not run.
 - **Linux: outliving the helper.** A process the worker starts can leave the worker's
   process group, and `Helper.Close` kills only that group. It stays confined (Landlock and
   the filter) but keeps the worker's access: its write paths, its proxy socket, CPU time.
@@ -126,6 +135,21 @@ executables:
      not show the binary's mount at all, as for a program in a chroot whose
      root directory is not a mount point, the write paths are searched for
      the binary itself, as they are for a hard link.
+   - A binary is often named by a path that leads through a symbolic link:
+     a `current` directory an updater repoints, a name in a `bin`
+     directory. The link decides which file runs, so a worker that can
+     replace one chooses the stage for every later worker, under any
+     policy. Each link followed to reach the binary is therefore checked as
+     the binary is: the directory that holds it and every directory above
+     that, by every name. The clients check the stage by the path they were
+     configured with. Before, they resolved it first, and a policy whose
+     write path held the link and not its target started a worker
+     (`TestStartRefusesAPolicyThatCouldRepointTheStage`, macOS 27.2 and
+     Linux 7.0.14, 2026-12-01). The stage, checking itself, knows only its
+     resolved path: **a host in another language, which has no client to do
+     this, must keep the links to its stage out of `WritePaths` itself.**
+     The policy is refused before the stage is run for any purpose
+     (`TestTheStageIsNotRunBeforeItsWritePathsAreChecked`).
    - A binary that is no longer there, as when an updater has removed the
      version a running host was started from, has nothing to rewrite. A
      worker that can write where it was can put a file back, which the
@@ -277,7 +301,7 @@ Network and IPC rights are handled with no allow rules, so they are denied outri
 - **`clone`** returns `EPERM` if any namespace flag in `0x7e020080` (`CLONE_NEW*`) or `CLONE_PARENT` (`0x8000`) is set; ordinary thread and process creation is allowed. A process made with `CLONE_PARENT` would be a child of the host, which never reaps it.
 - **`open`** and **`openat`** return `EPERM` if `O_TRUNC` (`0x200`) is set, and **`creat`**, which always truncates, returns `EPERM`, unless the policy sets `Policy.AllowTruncate` or `Policy.GPU` (the NVIDIA library opens files of its own process that way). Then they and `truncate` are not filtered, and Landlock's truncate right decides per file.
 - **`ioctl`** returns `EPERM` for these request codes: `FS_IOC_SETFLAGS` (`0x40086602`), `FS_IOC32_SETFLAGS` (`0x40046602`), `FS_IOC_FSSETXATTR` (`0x401c5820`), `TIOCSTI` (`0x5412`).
-- **`prlimit64`** returns `EPERM` unless its first argument is `0` or the worker's own PID. A process may read and change its own resource limits and nobody else's; the kernel would let it change those of any process of the same user, and a CPU limit of one second kills a process.
+- **`prlimit64`** returns `EPERM` unless its first argument is `0`, which names the calling process. A process may read and change its own resource limits and nobody else's; the kernel would let it change those of any process of the same user, and a CPU limit of one second kills a process. A process ID is refused even when it is the caller's own: a number in the filter would outlive the process it named.
 - **`fcntl`** with `F_SETOWN` (`8`) or `F_SETOWN_EX` (`15`), and **`ioctl`** with `FIOSETOWN` (`0x8901`), `SIOCSPGRP` (`0x8902`), return `EPERM` where the kernel has no Landlock signal scope (below ABI 6, Linux 6.12). They choose the process that a descriptor's signals go to, and without the scope that could be any process of the same user, with any signal. From ABI 6 the scope keeps those signals inside the sandbox and they are not filtered.
 - **`tgkill`** and **`tkill`** return `EPERM` unless their first argument is the worker's own PID, and **`kill`** is denied outright (below), unless the policy sets `Policy.AllowSignals`. Then none of the three is filtered and Landlock's signal scope decides: a signal reaches only a process in the worker's own sandbox. That needs Landlock ABI 6 (Linux 6.12); on an older kernel a policy that sets it is refused.
 - **`socket`** is denied outright (below) unless the policy sets `Policy.ProxySocket`. Then it is allowed only for domain `AF_UNIX` (`1`) with type `SOCK_STREAM` (`1`), alone or with `SOCK_NONBLOCK` (`0x800`) and `SOCK_CLOEXEC` (`0x80000`); any other domain, type or flag returns `EPERM`.

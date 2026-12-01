@@ -266,3 +266,63 @@ func TestCheckOutsideWritePathsForAFileThatIsGone(t *testing.T) {
 		}
 	}
 }
+
+// A binary is often reached through a symbolic link: a "current" directory
+// that an updater points at the installed version, a name in a bin directory.
+// The link decides which file runs. A worker that can replace a link on the
+// way can point the name at a file of its own, and the next start runs that
+// outside any sandbox, so each link followed to reach the file is checked as
+// the file is. Checking only where the name leads today once passed a write
+// path that held the link and not its target.
+func TestCheckOutsideWritePathsCoversTheLinksThatLeadToAFile(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := func(names ...string) string {
+		d := filepath.Join(append([]string{base}, names...)...)
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	link := func(target, name string) string {
+		if err := os.Symlink(target, name); err != nil {
+			t.Fatal(err)
+		}
+		return name
+	}
+	app, other := dir("opt", "app"), dir("other")
+	stage := filepath.Join(app, "stage")
+	if err := os.WriteFile(stage, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	toFile := link(stage, filepath.Join(dir("links"), "stage"))
+	toDir := link(app, filepath.Join(dir("current"), "app"))
+	relative := link(filepath.Join("..", "opt", "app", "stage"), filepath.Join(dir("rel"), "stage"))
+	second := link(stage, filepath.Join(dir("b"), "second"))
+	first := link(second, filepath.Join(dir("a"), "first"))
+	for _, c := range []struct {
+		name, file string
+		write      []string
+		refused    string // what the error must name; "" for no error
+	}{
+		{"a link to the file, write path elsewhere", toFile, []string{other}, ""},
+		{"a link to the file, in a write path", toFile, []string{filepath.Join(base, "links")}, toFile},
+		{"a link to the file's directory, in a write path", filepath.Join(toDir, "stage"), []string{filepath.Join(base, "current")}, toDir},
+		{"a relative link, in a write path", relative, []string{filepath.Join(base, "rel")}, relative},
+		{"a relative link, write path elsewhere", relative, []string{other}, ""},
+		{"the first of two links, in a write path", first, []string{filepath.Join(base, "a")}, first},
+		{"the second of two links, in a write path", first, []string{filepath.Join(base, "b")}, second},
+		{"two links, write path elsewhere", first, []string{other}, ""},
+		{"a write path above the link", toFile, []string{base}, base},
+	} {
+		err := Policy{WritePaths: c.write}.CheckOutsideWritePaths(c.file)
+		switch {
+		case c.refused == "" && err != nil:
+			t.Errorf("%s: %v, want no error", c.name, err)
+		case c.refused != "" && (err == nil || !strings.Contains(err.Error(), c.refused)):
+			t.Errorf("%s: %v, want an error naming %s", c.name, err, c.refused)
+		}
+	}
+}

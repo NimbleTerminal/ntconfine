@@ -248,7 +248,7 @@ func renderSeccomp() string {
 		return strings.Join(out, ", ")
 	}
 	fmt.Fprintf(&b, "- **`ioctl`** returns `EPERM` for these request codes: %s.\n", codes(deniedIoctls))
-	fmt.Fprintf(&b, "- **`prlimit64`** returns `EPERM` unless its first argument is `0` or the worker's own PID. A process may read and change its own resource limits and nobody else's; the kernel would let it change those of any process of the same user, and a CPU limit of one second kills a process.\n")
+	fmt.Fprintf(&b, "- **`prlimit64`** returns `EPERM` unless its first argument is `0`, which names the calling process. A process may read and change its own resource limits and nobody else's; the kernel would let it change those of any process of the same user, and a CPU limit of one second kills a process. A process ID is refused even when it is the caller's own: a number in the filter would outlive the process it named.\n")
 	fcntlName := map[uint32]string{fSetown: "F_SETOWN", fSetownEx: "F_SETOWN_EX"}
 	var commands []string
 	for _, c := range ownerCommands {

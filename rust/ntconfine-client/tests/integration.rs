@@ -74,6 +74,40 @@ fn test_rust_refuses_write_paths_over_binaries() {
             }
         }
     }
+
+    // The stage named through a symbolic link, the link in a write path and
+    // the stage itself outside: whoever can replace the link chooses the
+    // stage every later worker starts through.
+    let links = std::env::temp_dir().join(format!("ntc-stage-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&links);
+    std::fs::create_dir_all(&links).expect("create the link directory");
+    let links = std::fs::canonicalize(&links).expect("canonicalize");
+    let link = links.join("ntconfine-stage");
+    std::os::unix::fs::symlink(&stage_bin, &link).expect("symlink");
+    let mut pol = Policy::default_policy();
+    pol.exec_paths.push(exe.to_str().unwrap().to_string());
+    pol.write_paths.push(links.to_str().unwrap().to_string());
+    let spec = StageSpec::new(
+        exe.to_str().unwrap(),
+        vec!["--rust-worker-sleep".to_string()],
+        pol,
+    );
+    let got = start_stage(&link, &spec);
+    let _ = std::fs::remove_dir_all(&links);
+    match got {
+        Ok(mut proc) => {
+            let _ = proc.close();
+            panic!("a write path holding the link to the stage: started, want it refused");
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            let want = format!(
+                "would let the worker replace the symbolic link {}",
+                link.display()
+            );
+            assert!(msg.contains(&want), "{msg}; want {want:?}");
+        }
+    }
 }
 
 /// Connects to a Unix socket and reads the greeter's line, so "true" means

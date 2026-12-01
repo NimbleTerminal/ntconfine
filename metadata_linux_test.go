@@ -559,3 +559,37 @@ func TestBindsNeededLeavesOutAPathAnotherCovers(t *testing.T) {
 		}
 	}
 }
+
+// A policy that is going to be refused for what it would let the worker do
+// to the stage is refused before the stage is run at all. The check that
+// AllowMetadata works here runs the stage, and once came first.
+func TestTheStageIsNotRunBeforeItsWritePathsAreChecked(t *testing.T) {
+	exe, _ := os.Executable()
+	if !Available() {
+		t.Skip("no sandbox here")
+	}
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skip("no /bin/sh here")
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A stage that leaves a mark when it is run, in a directory the policy
+	// makes writable.
+	ran := filepath.Join(dir, "ran")
+	stage := filepath.Join(dir, "ntconfine-stage")
+	if err := os.WriteFile(stage, []byte("#!/bin/sh\n: > "+ran+"\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pol := DefaultPolicy(exe)
+	pol.WritePaths = []string{dir}
+	pol.AllowMetadata = true
+	_, _, err = Command(HelperConfig{Policy: pol, WorkerPath: exe, StagePath: stage, WorkerArgs: []string{sleepMarker}})
+	if err == nil || !strings.Contains(err.Error(), "would let the worker change "+stage) {
+		t.Errorf("Command: %v, want the policy refused for what it lets the worker do to the stage", err)
+	}
+	if _, err := os.Stat(ran); err == nil {
+		t.Error("the stage was run before the policy was refused")
+	}
+}

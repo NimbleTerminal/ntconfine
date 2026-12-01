@@ -316,8 +316,12 @@ Things to know before relying on them:
   every client and by the stage itself. A directory above the binary counts, however it
   is named, and so does a write path that holds another hard link to a binary you own
   (a link anywhere else is fine, such as the one `cargo build` leaves under
-  `target/debug/deps`). Install binaries outside the directories a worker may write; in the single-binary pattern, that means outside
-  the worker's scratch directory (`SECURITY.md` section 2).
+  `target/debug/deps`). A symbolic link on the way to the binary counts as the binary
+  does: if `StagePath` is `/opt/app/current/ntconfine-stage` and `current` is a link, a
+  write path that holds `current` is refused, since whoever replaces the link chooses the
+  stage. Pass `StagePath` as you configure it, not resolved. Install binaries, and the
+  links to them, outside the directories a worker may write; in the single-binary
+  pattern, that means outside the worker's scratch directory (`SECURITY.md` section 2).
 - **The proxy socket must not be under a `WritePaths` entry**, must exist before the worker
   starts, and on Linux must not be recreated while a worker is running: the worker's access
   belongs to the socket file that existed at start.

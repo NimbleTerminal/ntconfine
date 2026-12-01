@@ -220,6 +220,13 @@ fn verify_binary(path: &Path) -> io::Result<std::path::PathBuf> {
 /// write where it was can put a file there, which the program's next start
 /// would run, so the deepest directory that is left above it is checked in
 /// its place.
+///
+/// A file is given as the path it is started by, and that path may lead
+/// through symbolic links: a "current" directory an updater repoints, a name
+/// in a bin directory. A worker that can replace one of them can make the
+/// path name a file of its own, so each link followed to reach the file is
+/// checked too: the directory that holds it, and every directory above that.
+/// Give the path as configured, not one that has been resolved already.
 fn check_outside_write_paths(
     write_paths: &[String],
     files: &[std::path::PathBuf],
@@ -251,19 +258,14 @@ fn check_outside_write_paths(
     // that have another hard link somewhere (marked), and those whose other
     // paths the mount table cannot give.
     let mut search = Vec::new();
-    for file in files {
-        let (resolved, gone) =
-            resolve_or_directory_left(file).map_err(|e| examine("resolve", file, e))?;
-        // What the worker could do.
-        let harm = if gone {
-            format!("put a file at {}", file.display())
-        } else {
-            format!("change {}", resolved.display())
-        };
-        let meta = std::fs::metadata(&resolved).map_err(|e| examine("examine", &resolved, e))?;
-        // The file's own path, and any other the mount table gives it.
-        let mut names = vec![resolved.clone()];
-        let again = mounted_again_at(&resolved, meta.dev(), meta.ino())?;
+    // Refuses if a write path covers `resolved`, a path without symbolic
+    // links, by any of its names. `harm` says what the worker could then do.
+    // What the mount table cannot settle is left for the search below.
+    let mut check = |resolved: &Path, harm: String, hard_linkable: bool| -> io::Result<()> {
+        let meta = std::fs::metadata(resolved).map_err(|e| examine("examine", resolved, e))?;
+        // The path itself, and any other the mount table gives it.
+        let mut names = vec![resolved.to_path_buf()];
+        let again = mounted_again_at(resolved, meta.dev(), meta.ino())?;
         let placed = again.is_some();
         names.extend(again.unwrap_or_default());
         for name in &names {
@@ -273,7 +275,7 @@ fn check_outside_write_paths(
                     .iter()
                     .find(|(_, dev, ino)| *dev == meta.dev() && *ino == meta.ino())
                 {
-                    let also = if *name == resolved {
+                    let also = if name == resolved {
                         String::new()
                     } else {
                         format!(" and is also mounted at {}", name.display())
@@ -284,9 +286,32 @@ fn check_outside_write_paths(
                 }
             }
         }
-        let hard_linked = !gone && meta.nlink() > 1 && meta.uid() == euid;
+        let hard_linked = hard_linkable && meta.nlink() > 1 && meta.uid() == euid;
         if hard_linked || !placed {
             search.push((harm, meta.dev(), meta.ino(), hard_linked));
+        }
+        Ok(())
+    };
+    for file in files {
+        let (resolved, existing, gone) =
+            resolve_or_directory_left(file).map_err(|e| examine("resolve", file, e))?;
+        // What the worker could do.
+        let harm = if gone {
+            format!("put a file at {}", file.display())
+        } else {
+            format!("change {}", resolved.display())
+        };
+        check(&resolved, harm, !gone)?;
+        // Each symbolic link on the way: whoever can replace it decides what
+        // the path names.
+        for link in links_followed(&existing).map_err(|e| examine("resolve", file, e))? {
+            let holds = link.parent().unwrap_or(Path::new("/"));
+            let harm = format!(
+                "replace the symbolic link {} on the way to {}",
+                link.display(),
+                file.display()
+            );
+            check(holds, harm, false)?;
         }
     }
     if search.is_empty() {
@@ -358,15 +383,18 @@ fn mount_table() -> io::Result<Vec<Mount>> {
 
 /// Reads the table as the kernel writes it: the first field of a line is the
 /// mount's ID, the third the filesystem's device, the fourth the mounted
-/// directory within it, the fifth the mount point.
+/// directory within it, the fifth the mount point. The kernel puts one space
+/// between fields and writes a space, a tab, a newline and a backslash inside
+/// a name as escapes. Any other white space in a name (a carriage return, a
+/// form feed) is the name's own, so only the space separates: splitting on
+/// white space of every kind would cut such a name short and give the mount
+/// another place.
 #[cfg(target_os = "linux")]
 fn parse_mounts(table: &[u8]) -> Vec<Mount> {
     table
         .split(|c| *c == b'\n')
         .filter_map(|line| {
-            let mut fields = line
-                .split(|c| c.is_ascii_whitespace())
-                .filter(|f| !f.is_empty());
+            let mut fields = line.split(|c| *c == b' ');
             let id = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
             let dev = fields.nth(1)?;
             let root = fields.next()?;
@@ -573,23 +601,77 @@ fn without_deleted_mark(exe: std::path::PathBuf) -> std::path::PathBuf {
 
 /// Resolves the symbolic links in `file`. If nothing is at `file`, gives
 /// instead the deepest directory above it that exists, resolved, and `true`.
-/// A symbolic link whose target is missing is not "nothing": where it leads
-/// cannot be examined, and that is an error.
-fn resolve_or_directory_left(file: &Path) -> io::Result<(std::path::PathBuf, bool)> {
+/// The second path is the one that was resolved: `file`, or that directory
+/// as `file` names it. A symbolic link whose target is missing is not
+/// "nothing": where it leads cannot be examined, and that is an error.
+fn resolve_or_directory_left(
+    file: &Path,
+) -> io::Result<(std::path::PathBuf, std::path::PathBuf, bool)> {
     let missing = match std::fs::canonicalize(file) {
-        Ok(resolved) => return Ok((resolved, false)),
+        Ok(resolved) => return Ok((resolved, file.to_path_buf(), false)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => e,
         Err(e) => return Err(e),
     };
     for name in file.ancestors() {
         match std::fs::symlink_metadata(name) {
             Ok(_) if name == file => break, // a link to nothing
-            Ok(_) => return Ok((std::fs::canonicalize(name)?, true)),
+            Ok(_) => return Ok((std::fs::canonicalize(name)?, name.to_path_buf(), true)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
     }
     Err(missing)
+}
+
+/// The symbolic links followed in resolving `path`, which must exist: each as
+/// the directory that holds it, itself free of links, joined with the link's
+/// name. A link's target can lead through further links; those are followed
+/// and returned too.
+fn links_followed(path: &Path) -> io::Result<Vec<std::path::PathBuf>> {
+    use std::path::{Component, PathBuf};
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let parts = |p: &Path| -> Vec<std::ffi::OsString> {
+        p.components()
+            .filter_map(|c| match c {
+                Component::Normal(name) => Some(name.to_os_string()),
+                Component::ParentDir => Some("..".into()),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut links = Vec::new();
+    let mut resolved = PathBuf::from("/");
+    // The components still to walk, the next one last.
+    let mut pending = parts(&path);
+    pending.reverse();
+    while let Some(part) = pending.pop() {
+        if part == ".." {
+            resolved.pop();
+            continue;
+        }
+        let next = resolved.join(&part);
+        if !std::fs::symlink_metadata(&next)?.file_type().is_symlink() {
+            resolved = next;
+            continue;
+        }
+        let target = std::fs::read_link(&next)?;
+        links.push(next);
+        if links.len() > 255 {
+            return Err(io::Error::other(format!(
+                "too many symbolic links in {}",
+                path.display()
+            )));
+        }
+        if target.is_absolute() {
+            resolved = PathBuf::from("/");
+        }
+        pending.extend(parts(&target).into_iter().rev());
+    }
+    Ok(links)
 }
 
 /// Looks under `root` for another name of any of `targets`, each a device
@@ -1016,12 +1098,12 @@ pub fn start_stage_in(
             "ntconfine: stage_path is required",
         ));
     }
+    // The stage as it was named, not as it resolved: the links on the way to
+    // it are checked too.
+    let configured = stage_path.to_path_buf();
     let stage_path = verify_binary(stage_path)?;
     spec.validate()?;
-    check_outside_write_paths(
-        &spec.policy.write_paths,
-        &[stage_path.clone(), host_executable()?],
-    )?;
+    check_outside_write_paths(&spec.policy.write_paths, &[configured, host_executable()?])?;
     hide_environment();
     match dir {
         Some(dir) => match dir.to_str() {
@@ -1382,6 +1464,10 @@ mod tests {
 40 22 8:5 / /mnt/a/b rw,relatime - tmpfs tmpfs rw
 41 22 8:6 / /mnt/a rw,relatime - tmpfs tmpfs rw
 42 22 8:6 / /srv/w/y rw,relatime - tmpfs tmpfs rw
+50 22 8:7 /no\xc2\xa0break /mnt/no\xc2\xa0break rw,relatime - ext4 /dev/sde1 rw
+51 22 8:7 / /vol rw,relatime - ext4 /dev/sde1 rw
+52 22 8:8 / /mnt/form\x0cfeed\rreturn rw,relatime - ext4 /dev/sdf1 rw
+53 22 8:8 /x /again rw,relatime - ext4 /dev/sdf1 rw
 ";
         let mounts = parse_mounts(table);
         for (name, mount, path, want) in [
@@ -1433,6 +1519,21 @@ mod tests {
                 41,
                 "/mnt/a/b/host",
                 vec!["/srv/w/y/b/host"],
+            ),
+            // The kernel writes a space, a tab, a newline and a backslash as
+            // escapes and separates fields with a space. Any other white
+            // space in a name is part of the name.
+            (
+                "a mount point with a no-break space",
+                50,
+                "/mnt/no\u{a0}break/host",
+                vec!["/vol/no\u{a0}break/host"],
+            ),
+            (
+                "a mount point with a form feed and a carriage return",
+                52,
+                "/mnt/form\x0cfeed\rreturn/x/host",
+                vec!["/again/host"],
             ),
         ] {
             let mut got: Vec<String> = other_names(&mounts, mount, path.as_bytes())
@@ -1612,6 +1713,103 @@ mod tests {
         for file in [dangling.clone(), dangling.join("bin").join("app")] {
             let got = check_outside_write_paths(&elsewhere, std::slice::from_ref(&file));
             assert!(got.is_err(), "{}: accepted", file.display());
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A binary is often reached through a symbolic link: a "current"
+    /// directory that an updater points at the installed version, a name in a
+    /// bin directory. The link decides which file runs. A worker that can
+    /// replace a link on the way can point the name at a file of its own, so
+    /// each link followed to reach the file is checked as the file is.
+    #[test]
+    fn check_outside_write_paths_covers_the_links_that_lead_to_a_file() {
+        let base = std::env::temp_dir().join(format!("ntc-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        let dir = |name: &str| {
+            let d = base.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        };
+        let link = |target: &Path, name: std::path::PathBuf| {
+            std::os::unix::fs::symlink(target, &name).unwrap();
+            name
+        };
+        let (app, other) = (dir("opt/app"), dir("other"));
+        let stage = app.join("stage");
+        std::fs::write(&stage, b"#!/bin/sh\n").unwrap();
+        let to_file = link(&stage, dir("links").join("stage"));
+        let to_dir = link(&app, dir("current").join("app"));
+        let relative = link(Path::new("../opt/app/stage"), dir("rel").join("stage"));
+        let second = link(&stage, dir("b").join("second"));
+        let first = link(&second, dir("a").join("first"));
+        let s = |p: &Path| p.to_str().unwrap().to_string();
+        for (name, file, write, refused) in [
+            (
+                "a link to the file, write path elsewhere",
+                to_file.clone(),
+                other.clone(),
+                None,
+            ),
+            (
+                "a link to the file, in a write path",
+                to_file.clone(),
+                base.join("links"),
+                Some(to_file.clone()),
+            ),
+            (
+                "a link to the file's directory, in a write path",
+                to_dir.join("stage"),
+                base.join("current"),
+                Some(to_dir.clone()),
+            ),
+            (
+                "a relative link, in a write path",
+                relative.clone(),
+                base.join("rel"),
+                Some(relative.clone()),
+            ),
+            (
+                "a relative link, write path elsewhere",
+                relative.clone(),
+                other.clone(),
+                None,
+            ),
+            (
+                "the first of two links, in a write path",
+                first.clone(),
+                base.join("a"),
+                Some(first.clone()),
+            ),
+            (
+                "the second of two links, in a write path",
+                first.clone(),
+                base.join("b"),
+                Some(second.clone()),
+            ),
+            (
+                "two links, write path elsewhere",
+                first.clone(),
+                other.clone(),
+                None,
+            ),
+            (
+                "a write path above the link",
+                to_file.clone(),
+                base.clone(),
+                Some(base.clone()),
+            ),
+        ] {
+            let got = check_outside_write_paths(&[s(&write)], std::slice::from_ref(&file));
+            match refused {
+                None => assert!(got.is_ok(), "{name}: {got:?}"),
+                Some(named) => {
+                    let msg = got.expect_err(name).to_string();
+                    assert!(msg.contains(&s(&named)), "{name}: {msg}");
+                }
+            }
         }
         let _ = std::fs::remove_dir_all(&base);
     }

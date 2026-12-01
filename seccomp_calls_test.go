@@ -581,9 +581,11 @@ func TestFilterRefusesSyscallsNewerThanTheTable(t *testing.T) {
 }
 
 // A worker may read and change its own resource limits, by pid 0 (as the C
-// library and Go ask) or by its own pid, and nobody else's: the kernel lets
-// any process of the same user change another's, and a CPU limit of one
-// second kills it.
+// library and Go ask), and nobody else's: the kernel lets any process of the
+// same user change another's, and a CPU limit of one second kills it. Its
+// own process ID is not let through: a process the worker starts inherits
+// the filter, and once the worker has gone that number can be another
+// process's.
 func TestFilterKeepsResourceLimitsToTheWorker(t *testing.T) {
 	const allow, eperm = uint32(seccompRetAllow), uint32(seccompRetErrno | linuxEPERM)
 	for goarch, audit := range seccompArches {
@@ -593,7 +595,7 @@ func TestFilterKeepsResourceLimitsToTheWorker(t *testing.T) {
 				t.Fatal(err)
 			}
 			nr, _, _ := syscallNR(goarch, "prlimit64")
-			for pid, want := range map[uint32]uint32{0: allow, 4242: allow, 1: eperm, 4241: eperm, 9999: eperm, 0xffffffff: eperm} {
+			for pid, want := range map[uint32]uint32{0: allow, 4242: eperm, 1: eperm, 4241: eperm, 9999: eperm, 0xffffffff: eperm} {
 				if got := evalSeccompBPF(t, prog, uint32(nr), audit, pid, 0, 0, 0); got != want {
 					t.Errorf("%s %+v: prlimit64(pid %d) = %#x, want %#x", goarch, opt, pid, got, want)
 				}

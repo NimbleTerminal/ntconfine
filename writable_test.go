@@ -99,6 +99,55 @@ func TestStartRefusesAPolicyThatCouldRewriteTheStage(t *testing.T) {
 	}
 }
 
+// A stage is often configured by a path that leads through a symbolic link:
+// a "current" directory, a name in a bin directory. Whoever can replace the
+// link chooses the stage every later worker starts through, under any policy.
+// A policy whose write paths hold the link, and not the stage it points at
+// today, is refused all the same.
+func TestStartRefusesAPolicyThatCouldRepointTheStage(t *testing.T) {
+	exe := resolvedExecutable(t)
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	installed, links := filepath.Join(base, "installed"), filepath.Join(base, "links")
+	for _, d := range []string{installed, links} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	body, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(installed, "ntconfine-stage"), body, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stage := filepath.Join(links, "ntconfine-stage")
+	if err := os.Symlink(filepath.Join(installed, "ntconfine-stage"), stage); err != nil {
+		t.Fatal(err)
+	}
+	pol := DefaultPolicy(exe)
+	pol.WritePaths = []string{links}
+	want := "would let the worker replace the symbolic link " + stage
+	if runtime.GOOS == "linux" {
+		h, err := StartHelper(HelperConfig{Policy: pol, WorkerPath: exe, StagePath: stage, WorkerArgs: []string{sleepMarker}})
+		if err == nil || !strings.Contains(err.Error(), want) {
+			if err == nil {
+				_ = h.Close()
+			}
+			t.Errorf("StartHelper: %v, want %q", err, want)
+		}
+	}
+	spec := confine.StageSpec{Version: SpecVersion, Policy: pol, WorkerPath: exe, WorkerArgs: []string{sleepMarker}}
+	if proc, err := confine.StartStage(stage, nil, spec); err == nil || !strings.Contains(err.Error(), want) {
+		if err == nil {
+			_ = proc.Close()
+		}
+		t.Errorf("StartStage: %v, want %q", err, want)
+	}
+}
+
 // A host in another language starts the stage itself, with no client library
 // to check the policy, so the stage refuses on its own a policy that would
 // let the worker rewrite the stage.

@@ -31,12 +31,17 @@ func mountTable() ([]mount, error) {
 
 // parseMounts reads the table as the kernel writes it: the first field of a
 // line is the mount's ID, the third the filesystem's device, the fourth the
-// mounted directory within it, the fifth the mount point.
+// mounted directory within it, the fifth the mount point. The kernel puts
+// one space between fields and writes a space, a tab, a newline and a
+// backslash inside a name as escapes. Any other white space in a name (a
+// no-break space, a carriage return) is the name's own, so only the space
+// separates: splitting on white space of every kind would cut such a name
+// short and give the mount another place.
 func parseMounts(text string) []mount {
 	var ms []mount
 	for _, line := range strings.Split(text, "\n") {
-		f := strings.Fields(line)
-		if len(f) < 5 {
+		f := strings.SplitN(line, " ", 6)
+		if len(f) < 6 {
 			continue
 		}
 		id, err := strconv.Atoi(f[0])

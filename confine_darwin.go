@@ -538,6 +538,10 @@ func writeProfileIn(dir, sbpl string, ephemeral bool) (string, func(), error) {
 	return name, func() { _ = os.Remove(name) }, nil
 }
 
+// stageOutsideWritePaths has nothing to check: StartHelper and Command start
+// sandbox-exec themselves on macOS, with no stage between.
+func stageOutsideWritePaths(HelperConfig) error { return nil }
+
 func helperCommand(cfg HelperConfig, workerPath string, ephemeral bool) (*exec.Cmd, func(), error) {
 	pol := cfg.Policy
 	if !slices.Contains(pol.ExecPaths, workerPath) {

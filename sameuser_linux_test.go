@@ -242,7 +242,7 @@ func TestWorkerCannotReachOtherProcessesOfItsUser(t *testing.T) {
 	}
 	for name, want := range map[string]string{
 		"prlimit_outside": refused, "prlimit_outside_read": refused,
-		"prlimit_self_pid0": "ok", "prlimit_self_pid": "ok", "setrlimit_self": "ok",
+		"prlimit_self_pid0": "ok", "prlimit_self_pid": refused, "setrlimit_self": "ok",
 		"shmget": refused, "mq_unlink": refused, "mq_open": refused, "clone_parent": refused,
 		"fsetown": owner, "fsetown_ex": owner, "fiosetown": owner,
 	} {

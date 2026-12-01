@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 )
 
 // CheckOutsideWritePaths returns an error if a worker under p could change
@@ -30,6 +31,13 @@ import (
 // each: every such path is checked, from the mount table. A WritePaths entry
 // that does not exist yet is ignored: no existing file can be under it. A
 // file that cannot be examined is an error.
+//
+// A file is given as the path it is started by, and that path may lead
+// through symbolic links: a "current" directory an updater repoints, a name
+// in a bin directory. A worker that can replace one of them can make the path
+// name a file of its own, so each link followed to reach the file is checked
+// too: the directory that holds it, and every directory above that. Give the
+// path as configured, not one that has been resolved already.
 //
 // A file that is not there, such as the executable of a program whose file
 // was removed after it started, has nothing to change. A worker that can
@@ -76,20 +84,15 @@ func (p Policy) CheckOutsideWritePaths(files ...string) error {
 		hardLinked bool
 	}
 	var search []sought
-	for _, file := range files {
-		resolved, gone, err := resolveOrDirectoryLeft(file)
-		if err != nil {
-			return fmt.Errorf("ntconfine: resolve %s: %w", file, err)
-		}
-		harm := "change " + resolved
-		if gone {
-			harm = "put a file at " + file
-		}
+	// check refuses if a write path covers resolved, a path without symbolic
+	// links, by any of its names. harm says what the worker could then do.
+	// What the mount table cannot settle is left for the search below.
+	check := func(resolved, harm string, hardLinkable bool) error {
 		info, err := os.Stat(resolved)
 		if err != nil {
 			return fmt.Errorf("ntconfine: examine %s: %w", resolved, err)
 		}
-		// The file's own path, and any other the mount table gives it.
+		// The path itself, and any other the mount table gives it.
 		again, placed, err := mountedAgainAt(resolved, info)
 		if err != nil {
 			return err
@@ -116,8 +119,33 @@ func (p Policy) CheckOutsideWritePaths(files ...string) error {
 				dir = parent
 			}
 		}
-		if hardLinked := !gone && ownHardLinked(info); hardLinked || !placed {
+		if hardLinked := hardLinkable && ownHardLinked(info); hardLinked || !placed {
 			search = append(search, sought{examined{resolved, info}, harm, hardLinked})
+		}
+		return nil
+	}
+	for _, file := range files {
+		resolved, existing, gone, err := resolveOrDirectoryLeft(file)
+		if err != nil {
+			return fmt.Errorf("ntconfine: resolve %s: %w", file, err)
+		}
+		harm := "change " + resolved
+		if gone {
+			harm = "put a file at " + file
+		}
+		if err := check(resolved, harm, !gone); err != nil {
+			return err
+		}
+		// Each symbolic link on the way: whoever can replace it decides
+		// what the path names.
+		links, err := linksFollowed(existing)
+		if err != nil {
+			return fmt.Errorf("ntconfine: resolve %s: %w", file, err)
+		}
+		for _, link := range links {
+			if err := check(filepath.Dir(link), "replace the symbolic link "+link+" on the way to "+file, false); err != nil {
+				return err
+			}
 		}
 	}
 	if len(search) == 0 {
@@ -160,29 +188,80 @@ func (p Policy) CheckOutsideWritePaths(files ...string) error {
 
 // resolveOrDirectoryLeft resolves the symbolic links in file. If nothing is
 // at file, it returns instead the deepest directory above it that exists,
-// resolved, and gone as true. A symbolic link whose target is missing is not
-// "nothing": where it leads cannot be examined, and that is an error.
-func resolveOrDirectoryLeft(file string) (resolved string, gone bool, err error) {
+// resolved, and gone as true. existing is the path that was resolved: file,
+// or that directory as file names it. A symbolic link whose target is missing
+// is not "nothing": where it leads cannot be examined, and that is an error.
+func resolveOrDirectoryLeft(file string) (resolved, existing string, gone bool, err error) {
 	resolved, err = filepath.EvalSymlinks(file)
 	if err == nil || !errors.Is(err, fs.ErrNotExist) {
-		return resolved, false, err
+		return resolved, file, false, err
 	}
 	for name := file; ; {
 		if _, lerr := os.Lstat(name); lerr == nil {
 			if name == file {
-				return "", false, err // a link to nothing
+				return "", "", false, err // a link to nothing
 			}
 			resolved, err = filepath.EvalSymlinks(name)
-			return resolved, true, err
+			return resolved, name, true, err
 		} else if !errors.Is(lerr, fs.ErrNotExist) {
-			return "", false, lerr
+			return "", "", false, lerr
 		}
 		parent := filepath.Dir(name)
 		if parent == name {
-			return "", false, err
+			return "", "", false, err
 		}
 		name = parent
 	}
+}
+
+// linksFollowed returns the symbolic links followed in resolving path, which
+// must exist: each as the directory that holds it, itself free of links,
+// joined with the link's name. A link's target can lead through further
+// links; those are followed and returned too.
+func linksFollowed(path string) ([]string, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	const separator = string(filepath.Separator)
+	root := filepath.VolumeName(path) + separator
+	split := func(p string) []string {
+		return strings.Split(strings.TrimPrefix(p, filepath.VolumeName(p)), separator)
+	}
+	var links []string
+	resolved, pending := root, split(path)
+	for len(pending) > 0 {
+		part := pending[0]
+		pending = pending[1:]
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			resolved = filepath.Dir(resolved)
+			continue
+		}
+		next := filepath.Join(resolved, part)
+		info, err := os.Lstat(next)
+		if err != nil {
+			return nil, err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			resolved = next
+			continue
+		}
+		if links = append(links, next); len(links) > 255 {
+			return nil, fmt.Errorf("too many symbolic links in %s", path)
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return nil, err
+		}
+		if filepath.IsAbs(target) {
+			resolved = filepath.VolumeName(target) + separator
+		}
+		pending = append(split(target), pending...)
+	}
+	return links, nil
 }
 
 // hardLinkUnder looks under root for another name of any of targets: a hard

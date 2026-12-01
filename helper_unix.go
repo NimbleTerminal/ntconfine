@@ -104,6 +104,22 @@ func commandWithMode(cfg HelperConfig, ephemeral bool) (*exec.Cmd, Support, *con
 	if cfg.Policy.AllowSignals && sup.Available && !sup.Signals {
 		return nil, Support{}, nil, nil, fmt.Errorf("%w: this system cannot keep a worker's signals inside its sandbox (%s)", ErrUnavailable, sup.Detail)
 	}
+	// A worker that could rewrite this program, or the stage, would have its
+	// code run unconfined the next time either starts. The stage is checked
+	// here as well as by itself, and before anything runs it: finding out
+	// below whether AllowMetadata works does.
+	host, err := os.Executable()
+	if err != nil {
+		return nil, Support{}, nil, nil, fmt.Errorf("ntconfine: find this program's executable: %w", err)
+	}
+	if err := cfg.Policy.CheckOutsideWritePaths(host); err != nil {
+		return nil, Support{}, nil, nil, err
+	}
+	if sup.Available {
+		if err := stageOutsideWritePaths(cfg); err != nil {
+			return nil, Support{}, nil, nil, err
+		}
+	}
 	if cfg.Policy.AllowMetadata && sup.Available {
 		if err := MetadataAvailable(cfg); err != nil {
 			return nil, Support{}, nil, nil, err
@@ -122,16 +138,6 @@ func commandWithMode(cfg HelperConfig, ephemeral bool) (*exec.Cmd, Support, *con
 		// Without a readable working directory a process that touches the
 		// GPU dies at start-up with no message. Say why instead.
 		return nil, Support{}, nil, nil, errors.New("ntconfine: a policy that grants the GPU needs HelperConfig.Dir set to a directory the worker may read")
-	}
-	// A worker that could rewrite this program would have its code run
-	// unconfined the next time the program starts. (On Linux the stage
-	// binary is checked in helperCommand, and by the stage itself.)
-	host, err := os.Executable()
-	if err != nil {
-		return nil, Support{}, nil, nil, fmt.Errorf("ntconfine: find this program's executable: %w", err)
-	}
-	if err := cfg.Policy.CheckOutsideWritePaths(host); err != nil {
-		return nil, Support{}, nil, nil, err
 	}
 	enforced := sup.Available
 	var (
