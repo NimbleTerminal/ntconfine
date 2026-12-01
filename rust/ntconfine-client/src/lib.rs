@@ -62,8 +62,12 @@ pub struct Policy {
     /// inherits a file, a directory or a named pipe the host opened, which
     /// those mounts do not cover; pass paths, unnamed pipes or sockets. Each
     /// write path is a mount of its own there, so a rename or a hard link
-    /// from one write path to another fails as between filesystems. Matches
-    /// the Go `Policy.AllowMetadata`.
+    /// from one write path to another fails as between filesystems; a write
+    /// path inside another is part of that one. The child process is then a
+    /// second stage process that waits for the worker: it passes on the
+    /// signals it is sent and ends as the worker ended. `SIGSTOP` stops it
+    /// and not the worker, and a signal sent to the whole process group
+    /// can reach the worker twice. Matches the Go `Policy.AllowMetadata`.
     pub allow_metadata: bool,
     /// Lets the worker use the machine's GPU for computation (Apple silicon
     /// hardware, or the NVIDIA driver on Linux; elsewhere the stage refuses
@@ -210,6 +214,12 @@ fn verify_binary(path: &Path) -> io::Result<std::path::PathBuf> {
 /// The same search is made for a file whose mount the mount table does not
 /// show, since the table then cannot give its other paths: a program in a
 /// chroot whose root directory is not a mount point is such a file.
+///
+/// A file that is not there, such as the executable of a program whose file
+/// was removed after it started, has nothing to change. A worker that can
+/// write where it was can put a file there, which the program's next start
+/// would run, so the deepest directory that is left above it is checked in
+/// its place.
 fn check_outside_write_paths(
     write_paths: &[String],
     files: &[std::path::PathBuf],
@@ -242,7 +252,14 @@ fn check_outside_write_paths(
     // paths the mount table cannot give.
     let mut search = Vec::new();
     for file in files {
-        let resolved = std::fs::canonicalize(file).map_err(|e| examine("resolve", file, e))?;
+        let (resolved, gone) =
+            resolve_or_directory_left(file).map_err(|e| examine("resolve", file, e))?;
+        // What the worker could do.
+        let harm = if gone {
+            format!("put a file at {}", file.display())
+        } else {
+            format!("change {}", resolved.display())
+        };
         let meta = std::fs::metadata(&resolved).map_err(|e| examine("examine", &resolved, e))?;
         // The file's own path, and any other the mount table gives it.
         let mut names = vec![resolved.clone()];
@@ -262,15 +279,14 @@ fn check_outside_write_paths(
                         format!(" and is also mounted at {}", name.display())
                     };
                     return Err(invalid_input(format!(
-                        "ntconfine: write_paths entry {w} would let the worker change {}, which runs outside the sandbox{also}",
-                        resolved.display()
+                        "ntconfine: write_paths entry {w} would let the worker {harm}, which runs outside the sandbox{also}"
                     )));
                 }
             }
         }
-        let hard_linked = meta.nlink() > 1 && meta.uid() == euid;
+        let hard_linked = !gone && meta.nlink() > 1 && meta.uid() == euid;
         if hard_linked || !placed {
-            search.push((resolved, meta.dev(), meta.ino(), hard_linked));
+            search.push((harm, meta.dev(), meta.ino(), hard_linked));
         }
     }
     if search.is_empty() {
@@ -289,31 +305,28 @@ fn check_outside_write_paths(
             match hard_link_under(root, &targets) {
                 Ok(None) => {}
                 Ok(Some((link, which))) => {
-                    let (file, _, _, hard_linked) = &search[which];
+                    let (harm, _, _, hard_linked) = &search[which];
                     let how = if *hard_linked {
                         ", through its hard link"
                     } else {
                         " and is also mounted at"
                     };
                     return Err(invalid_input(format!(
-                        "ntconfine: write_paths entry {w} would let the worker change {}, which runs outside the sandbox{how} {}",
-                        file.display(),
+                        "ntconfine: write_paths entry {w} would let the worker {harm}, which runs outside the sandbox{how} {}",
                         link.display()
                     )));
                 }
                 Err(e) => {
-                    let (file, _, _, hard_linked) = &search[0];
+                    let (harm, _, _, hard_linked) = &search[0];
                     let why = if *hard_linked {
-                        "has more than one hard link, and write_paths entry {w} could not be searched for another"
+                        "a second hard link"
                     } else {
-                        "the mount table does not show its mount, and write_paths entry {w} could not be searched for it"
-                    }
-                    .replace("{w}", w);
+                        "another mount"
+                    };
                     return Err(io::Error::new(
                         e.kind(),
                         format!(
-                            "ntconfine: {} runs outside the sandbox and {why}: {e}",
-                            file.display()
+                            "ntconfine: write_paths entry {w} could not be searched for {why} by which the worker could {harm}, which runs outside the sandbox: {e}"
                         ),
                     ));
                 }
@@ -558,6 +571,27 @@ fn without_deleted_mark(exe: std::path::PathBuf) -> std::path::PathBuf {
     exe
 }
 
+/// Resolves the symbolic links in `file`. If nothing is at `file`, gives
+/// instead the deepest directory above it that exists, resolved, and `true`.
+/// A symbolic link whose target is missing is not "nothing": where it leads
+/// cannot be examined, and that is an error.
+fn resolve_or_directory_left(file: &Path) -> io::Result<(std::path::PathBuf, bool)> {
+    let missing = match std::fs::canonicalize(file) {
+        Ok(resolved) => return Ok((resolved, false)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => e,
+        Err(e) => return Err(e),
+    };
+    for name in file.ancestors() {
+        match std::fs::symlink_metadata(name) {
+            Ok(_) if name == file => break, // a link to nothing
+            Ok(_) => return Ok((std::fs::canonicalize(name)?, true)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(missing)
+}
+
 /// Looks under `root` for another name of any of `targets`, each a device
 /// and an inode: a hard link, or the file itself in another mount of its
 /// filesystem. Returns that path and the index of its target. Either is on
@@ -583,14 +617,13 @@ fn hard_link_under(
             Err(e) if gone(&e) => continue,
             Err(e) => return Err(named(&path, e)),
         };
-        if meta.is_file() {
+        if meta.is_file() || meta.is_dir() {
             let found = targets
                 .iter()
                 .position(|(dev, ino)| *dev == meta.dev() && *ino == meta.ino());
             if let Some(which) = found {
                 return Ok(Some((path, which)));
             }
-            continue;
         }
         if !meta.is_dir() || !targets.iter().any(|(dev, _)| *dev == meta.dev()) {
             continue;
@@ -1317,12 +1350,12 @@ mod tests {
                 }
             }
         }
-        // A file that is not there cannot be examined; the error says which.
+        // A file that is not there could be put there; the error says which.
         let msg = check_outside_write_paths(&[s(&base)], &[base.join("absent")])
-            .expect_err("a file that does not exist")
+            .expect_err("a file that does not exist, under a write path")
             .to_string();
         assert!(
-            msg.contains("ntconfine: resolve") && msg.contains("absent"),
+            msg.contains("would let the worker put a file at") && msg.contains("absent"),
             "{msg}"
         );
         let _ = std::fs::remove_dir_all(&base);
@@ -1510,6 +1543,75 @@ mod tests {
             std::fs::set_permissions(&deep, std::fs::Permissions::from_mode(0o700)).unwrap();
             let msg = got.expect_err("an unreadable directory").to_string();
             assert!(msg.contains(&s(&deep)), "{msg}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A program whose file was removed after it started, as an updater does
+    /// when it installs the next version and deletes the old one. Nothing is
+    /// there to rewrite, but a worker that can write where the file was can
+    /// put one back, and the program's next start would run it. So the
+    /// directories that are left above it are checked in its place.
+    #[test]
+    fn check_outside_write_paths_for_a_file_that_is_gone() {
+        let base = std::env::temp_dir().join(format!("ntc-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        let versions = base.join("app").join("versions");
+        for d in [
+            &versions,
+            &base.join("app").join("other"),
+            &base.join("project"),
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let link = base.join("project").join("to-versions");
+        std::os::unix::fs::symlink(&versions, &link).unwrap();
+        let s = |p: &std::path::Path| p.to_str().unwrap().to_string();
+        let gone = versions.join("1.2").join("bin").join("app"); // 1.2 was removed whole
+        for (name, write, covered) in [
+            ("a project directory elsewhere", base.join("project"), false),
+            (
+                "a sibling of the directory that is left",
+                base.join("app").join("other"),
+                false,
+            ),
+            (
+                "the removed directory itself, which grants nothing",
+                versions.join("1.2"),
+                false,
+            ),
+            ("the directory that is left", versions.clone(), true),
+            ("a directory further up", base.clone(), true),
+            (
+                "a symbolic link to the directory that is left",
+                link.clone(),
+                true,
+            ),
+        ] {
+            let got = check_outside_write_paths(&[s(&write)], std::slice::from_ref(&gone));
+            if covered {
+                let msg = got.expect_err(name).to_string();
+                let want = format!(
+                    "entry {} would let the worker put a file at {}",
+                    write.display(),
+                    gone.display()
+                );
+                assert!(msg.contains(&want), "{name}: {msg}");
+            } else {
+                assert!(got.is_ok(), "{name}: {got:?}");
+            }
+        }
+
+        // A symbolic link whose target is missing is not nothing: where it
+        // leads cannot be examined.
+        let dangling = base.join("app").join("current");
+        std::os::unix::fs::symlink(versions.join("1.2"), &dangling).unwrap();
+        let elsewhere = [s(&base.join("project"))];
+        for file in [dangling.clone(), dangling.join("bin").join("app")] {
+            let got = check_outside_write_paths(&elsewhere, std::slice::from_ref(&file));
+            assert!(got.is_err(), "{}: accepted", file.display());
         }
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1737,8 +1839,16 @@ mod tests {
             out.status.success(),
             "the checks inside a chroot:\n{stdout}\n{stderr}"
         );
+        let ran = [
+            "inside_the_chroot_the_mount_table_lacks_the_mount",
+            "check_outside_write_paths_is_not_misled_by_a_hidden_mount",
+            "check_outside_write_paths_finds_the_binarys_directory_under_a_write_path",
+            "check_outside_write_paths_compares_files",
+        ]
+        .iter()
+        .all(|test| stdout.contains(&format!("{test} ... ok")));
         assert!(
-            stdout.contains("test result: ok. 5 passed") && !stderr.contains("cannot mount here"),
+            ran && !stderr.contains("cannot mount here"),
             "not every check ran inside the chroot:\n{stdout}\n{stderr}"
         );
     }

@@ -126,6 +126,12 @@ executables:
      not show the binary's mount at all, as for a program in a chroot whose
      root directory is not a mount point, the write paths are searched for
      the binary itself, as they are for a hard link.
+   - A binary that is no longer there, as when an updater has removed the
+     version a running host was started from, has nothing to rewrite. A
+     worker that can write where it was can put a file back, which the
+     host's next start would run, so the deepest directory left above it
+     is checked in its place. A symbolic link to nothing is still an
+     error: where it leads cannot be examined.
    - A file with a second hard link can be changed through that link. For
      a binary owned by this user that has one, every write path on the
      binary's filesystem is searched, and the policy is refused if a link is
@@ -205,6 +211,13 @@ threads before loading any worker libraries or executing worker code.
    `Probe().Available` is `false`, `Probe().Detail` names the kernel's ABI, and
    `StartHelper`, `Command`, and the stage fail closed with `ErrUnavailable`.
    The exact rights are under **Landlock rules** below.
+   **A rule on an entry of `/proc` is kept alive by a descriptor the worker
+   inherits.** A rule is tied to the file it was made for, and the proc
+   filesystem makes a file anew each time the kernel has dropped it from its
+   cache, as it does when memory is short; the rule then matches nothing. The
+   stage therefore leaves open, for each such entry, the descriptor it made
+   the rule with, which only names the entry and keeps it in the cache
+   (section 9).
 5. **Seccomp-BPF:** One filter is installed on all threads with
    `SECCOMP_SET_MODE_FILTER` and `SECCOMP_FILTER_TSYNC`. Its exact contents are
    under **Seccomp filter** below. `execve` stays allowed so the stage can
@@ -768,9 +781,11 @@ descriptor. **The stage cannot see a
 descriptor sent to the worker later over a socket**; see *What it exposes* below.
 
 1. The stage starts itself again inside a new user namespace and a new mount namespace,
-   and stays behind only to pass on the exit status. A running Go program cannot enter a
-   user namespace, so this takes a second process. It holds none of the worker's
-   descriptors and does nothing but wait.
+   and stays behind. A running Go program cannot enter a user namespace, so this takes a
+   second process. The host started that outer stage and holds its process ID, so it
+   stands in for the worker: it passes on to the worker each signal it is sent, and ends
+   as the worker ended, with the same exit status or by the same signal. It holds none of
+   the worker's descriptors, its standard streams included, and does nothing else.
 2. The inner stage checks that it is in a user namespace made for it, one that maps a
    single user. In anything else, the machine's own namespace included, it touches no mount
    and the worker does not start. The outer stage marks the inner one through its
@@ -778,7 +793,9 @@ descriptor sent to the worker later over a socket**; see *What it exposes* below
    policy that sets this option, and for any other it changes nothing
    (`TestStageNamespaceMarkAloneChangesNothing`).
 3. It makes the mounts private, bind-mounts each writable path onto itself, makes every
-   mount read-only, makes those binds writable again, and checks the result.
+   mount read-only, makes those binds writable again, and checks the result. A writable
+   path that lies inside another on the same mount gets no bind of its own: the outer
+   one's covers it.
 4. It examines the descriptors the worker inherits, as above.
 5. It gives up, on every thread, the two capabilities it held for that, empties the
    capability bounding set, and checks that none is left.
@@ -795,7 +812,15 @@ descriptor sent to the worker later over a socket**; see *What it exposes* below
 - **Each `WritePaths` entry is a mount of its own**, so a rename or a hard link from one
   entry to another fails as it does between two filesystems. Within one entry both work.
   A worker that moves files between two directories needs their common parent listed
-  instead (seen on Linux 7.0.14, 2026-11-27; without the option both work).
+  (seen on Linux 7.0.14, 2026-11-27; without the option both work). An entry inside
+  another is part of that one and an ordinary directory: bound by itself as well, as it
+  once was, it could not be renamed or removed, and nothing could be moved across its edge
+  (`TestAWritePathInsideAnotherIsAnOrdinaryDirectory`).
+- **The host's process is the outer stage, not the worker.** It can be signalled and
+  waited for as the worker, with two differences. A stop signal that cannot be caught
+  stops the outer stage and leaves the worker running. A signal sent to the whole process
+  group, not to the one process, can reach the worker twice: once itself, once passed on
+  (from how the signals travel; not run).
 - **The set-ID bits stay refused** on the calls that set a mode (section 3). This does not
   cover the mode given when a file is created; see below.
 - With `Policy.GPU` the proc filesystem is left as it was, because the NVIDIA library
@@ -826,6 +851,14 @@ descriptor sent to the worker later over a socket**; see *What it exposes* below
   can no longer have its mode changed by a worker running as root.
 - `TestAllowMetadataWorkerLifecycle`: the worker's stderr reaches the host, and closing the
   helper leaves no process behind.
+- `TestTheHostsSignalReachesTheWorker`, `TestAWorkersDeathBySignalIsReportedAsThat` and
+  `TestAWorkersOutputClosesWhenTheWorkerClosesIt`, each run with and without the option
+  and expecting the same, on Linux 7.0.14 (aarch64, Docker Desktop) as root and as an
+  unprivileged user (2026-12-01): a worker handles the termination signal its host sends
+  and exits cleanly; a worker killed by a signal is reported as killed by it; and a stream
+  the worker closes ends for the host at once. Before, with the option, the signal ended
+  the outer stage and the worker was killed without running its handler, a death by
+  signal arrived as an exit status, and the stream stayed open until the worker exited.
 - `TestMetadataFilterChangesOnlyMetadataCalls`, in the simulator for both architectures.
 - Forty-four ordinary commands run in the box on Ubuntu 24.04 (file tools, `tar`, `rsync`,
   Python, `gcc`, `make`, `git`, and the ways of signalling a process): 13 succeed under a
@@ -863,8 +896,9 @@ does not answer is given up on (`TestMetadataAvailableGivesUpOnAStageThatDoesNot
   the calls that change mounts and namespaces as before (the generated region of
   section 3).
 - **A process outside the sandbox for as long as the worker runs**: the outer stage. It
-  runs no code but this library's wait loop, and the worker cannot signal it (Landlock's
-  scope, or the filter where that is missing) or trace it.
+  runs no code but this library's: it waits, and passes on the signals it is sent. The
+  worker cannot signal it (Landlock's scope, or the filter where that is missing) or trace
+  it, so it cannot have a signal passed back to itself or to anything else.
 - **Every filesystem mounted when the worker started stays in use until it ends.** The
   stage's mount namespace has a copy of each mount. A disk or share that is unmounted
   meanwhile disappears for the host, but its device stays busy: it cannot be ejected, and
@@ -906,6 +940,20 @@ does not answer is given up on (`TestMetadataAvailableGivesUpOnAStageThatDoesNot
   `sandbox-exec` without a stage, so there a Go host must itself open
   descriptors close-on-exec, as Go does; a cgo library that does not is not
   covered.
+- **One more kind reaches a Linux worker: a descriptor for each entry of `/proc`
+  its policy grants**, in `ReadPaths` or `WritePaths` or through `Policy.GPU`,
+  the whole of `/proc` excepted. Each only names its entry: nothing can be read
+  or written through it, and opening anything by way of it is decided by the
+  same Landlock rules. They sit above every descriptor of the contract, and
+  never where a worker looks for its connection. Nothing but the worker lives
+  as long as the worker, so the worker holds them; **a worker that closes every
+  descriptor it does not know gives the grant up**, and may lose it when the
+  kernel next drops its caches. Without them a
+  worker read `/proc/cpuinfo` and a file of its own process, the kernel was made
+  to drop its caches, and both were then refused (Linux 7.0.14, 2026-12-01;
+  `TestAGrantInProcSurvivesTheKernelDroppingItsCaches`, which needs root, and
+  `TestDescriptorsKeptForProcEntriesStayClearOfTheContract`). Not run with a
+  GPU under memory pressure.
 - **Unknown spec fields are refused:** a stage that receives a `StageSpec` with a
   field it does not know refuses it instead of ignoring it, because a host newer
   than its stage may be asking for a restriction the stage cannot apply.

@@ -102,7 +102,11 @@ Everything since v0.2.0, to be released as v0.3.0.
   fields before sending a spec to it. The v0.2 stage ignores unknown fields, so
   upgrade the stage alongside the client when adopting new policy settings.
 - **Descriptors above the spec descriptor no longer reach the worker.** Pass every
-  descriptor the worker needs in `ExtraFiles`, including after `Command`.
+  descriptor the worker needs in `ExtraFiles`, including after `Command`. A Linux worker
+  does inherit one descriptor of the stage's own for each entry of `/proc` its policy
+  grants, above the others: it only names the entry, and keeps the grant from lapsing when
+  the kernel drops its caches. A worker that closes descriptors it does not know should
+  leave these open.
 - **Linux: a syscall newer than the filter's table returns `ENOSYS`**, as on a kernel that
   does not have it, until it has been reviewed (`SECURITY.md` section 3).
 - **Linux: `clone` with `CLONE_PARENT` is refused, and so is `creat` without
@@ -113,8 +117,9 @@ Everything since v0.2.0, to be released as v0.3.0.
   refused**: the binary itself, or any directory above it, whatever it is called. So is a
   policy with a write path that holds another hard link to one of those binaries, when the
   binary is yours; a link anywhere else, such as the one `cargo build` leaves, is not
-  counted. In the single-binary pattern, keep the binary outside the worker's scratch
-  directory.
+  counted. A binary that is no longer there, such as that of a host whose updater removed
+  the version it was started from, is checked by the deepest directory left above it. In
+  the single-binary pattern, keep the binary outside the worker's scratch directory.
 - **`pkg/confine`: `StartStage` refuses a stage binary** that is not a regular executable
   file, is group- or world-writable, is set-ID, or is owned by someone other than you or
   root.
@@ -142,7 +147,10 @@ Everything since v0.2.0, to be released as v0.3.0.
   that inherits a file, a directory, a named pipe or a device the host opened does not
   start: give it paths, unnamed pipes or sockets. A rename or a hard link from one
   `WritePaths` entry to another fails under it, as between two filesystems; list their
-  common parent if the worker moves files between them.
+  common parent if the worker moves files between them. The process the host started is
+  then a stage process that waits for the worker: it passes on the signals it is sent and
+  ends as the worker ended, but `SIGSTOP` stops it and not the worker, and a signal sent
+  to the whole process group can reach the worker twice.
 - **`Policy.Camera`**: camera access for a macOS worker. Not in the Rust client.
 - **`HelperConfig.Dir` and `confine.StartStageIn`**: set the worker's working directory.
 - **`ErrCgoStage`**: returned when the Linux stage is linked with cgo, in place of a bare

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -528,4 +529,33 @@ func TestStageNamespaceMarkAloneChangesNothing(t *testing.T) {
 			t.Errorf("stage: %v, worker saw %q, want %q", err, out, want)
 		}
 	})
+}
+
+// Which write paths get a bind mount of their own in the worker's mount
+// namespace: all but one that another already covers.
+func TestBindsNeededLeavesOutAPathAnotherCovers(t *testing.T) {
+	// Mount 1 holds /w and most of what is under it; /w/vol is a filesystem
+	// mounted there (mount 2); /else is on mount 1 too.
+	mounts := map[string]int{"/w": 1, "/w/sub": 1, "/w/sub/deep": 1, "/w/vol": 2, "/w/vol/x": 2, "/else": 1, "/": 1, "/wide": 1}
+	id := func(p string) (int, bool) { n, ok := mounts[p]; return n, ok }
+	for _, c := range []struct {
+		name        string
+		paths, want []string
+	}{
+		{"one path", []string{"/w"}, []string{"/w"}},
+		{"a path inside another", []string{"/w", "/w/sub"}, []string{"/w"}},
+		{"given inner first", []string{"/w/sub", "/w"}, []string{"/w"}},
+		{"three deep", []string{"/w/sub/deep", "/w", "/w/sub"}, []string{"/w"}},
+		{"siblings", []string{"/w/sub", "/else"}, []string{"/w/sub", "/else"}},
+		{"a filesystem mounted inside keeps its own", []string{"/w", "/w/vol"}, []string{"/w", "/w/vol"}},
+		{"and covers what is inside it", []string{"/w", "/w/vol", "/w/vol/x"}, []string{"/w", "/w/vol"}},
+		{"a path given twice", []string{"/w", "/w"}, []string{"/w"}},
+		{"a name that only begins like another", []string{"/w", "/wide"}, []string{"/w", "/wide"}},
+		{"the root covers its own mount", []string{"/", "/w", "/w/vol"}, []string{"/", "/w/vol"}},
+		{"a path whose mount is not known", []string{"/w", "/w/unknown"}, []string{"/w", "/w/unknown"}},
+	} {
+		if got := bindsNeeded(c.paths, id); !slices.Equal(got, c.want) {
+			t.Errorf("%s: bindsNeeded(%q) = %q, want %q", c.name, c.paths, got, c.want)
+		}
+	}
 }

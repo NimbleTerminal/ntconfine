@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 )
 
 // CheckOutsideWritePaths returns an error if a worker under p could change
@@ -29,6 +30,12 @@ import (
 // each: every such path is checked, from the mount table. A WritePaths entry
 // that does not exist yet is ignored: no existing file can be under it. A
 // file that cannot be examined is an error.
+//
+// A file that is not there, such as the executable of a program whose file
+// was removed after it started, has nothing to change. A worker that can
+// write where it was can put a file there, which the program's next start
+// would run, so the deepest directory that is left above it is checked in its
+// place.
 //
 // A file with more than one hard link can also be changed through another of
 // its links. For a file owned by this user that has one, every WritePaths
@@ -65,13 +72,18 @@ func (p Policy) CheckOutsideWritePaths(files ...string) error {
 	// link somewhere, and those whose other paths the mount table cannot give.
 	type sought struct {
 		examined
+		harm       string // what the worker could do: "change <file>", "put a file at <file>"
 		hardLinked bool
 	}
 	var search []sought
 	for _, file := range files {
-		resolved, err := filepath.EvalSymlinks(file)
+		resolved, gone, err := resolveOrDirectoryLeft(file)
 		if err != nil {
 			return fmt.Errorf("ntconfine: resolve %s: %w", file, err)
+		}
+		harm := "change " + resolved
+		if gone {
+			harm = "put a file at " + file
 		}
 		info, err := os.Stat(resolved)
 		if err != nil {
@@ -93,9 +105,9 @@ func (p Policy) CheckOutsideWritePaths(files ...string) error {
 						continue
 					}
 					if name != resolved {
-						return fmt.Errorf("ntconfine: WritePaths entry %s would let the worker change %s, which runs outside the sandbox and is also mounted at %s", e.path, resolved, name)
+						return fmt.Errorf("ntconfine: WritePaths entry %s would let the worker %s, which runs outside the sandbox and is also mounted at %s", e.path, harm, name)
 					}
-					return fmt.Errorf("ntconfine: WritePaths entry %s would let the worker change %s, which runs outside the sandbox", e.path, resolved)
+					return fmt.Errorf("ntconfine: WritePaths entry %s would let the worker %s, which runs outside the sandbox", e.path, harm)
 				}
 				parent := filepath.Dir(dir)
 				if parent == dir {
@@ -104,8 +116,8 @@ func (p Policy) CheckOutsideWritePaths(files ...string) error {
 				dir = parent
 			}
 		}
-		if hardLinked := ownHardLinked(info); hardLinked || !placed {
-			search = append(search, sought{examined{resolved, info}, hardLinked})
+		if hardLinked := !gone && ownHardLinked(info); hardLinked || !placed {
+			search = append(search, sought{examined{resolved, info}, harm, hardLinked})
 		}
 	}
 	if len(search) == 0 {
@@ -136,14 +148,41 @@ func (p Policy) CheckOutsideWritePaths(files ...string) error {
 				return fmt.Errorf("ntconfine: %s runs outside the sandbox and has more than one hard link, and WritePaths entry %s could not be searched for another: %w", search[0].path, e.path, err)
 			}
 			if f := search[which]; link != "" && !f.hardLinked {
-				return fmt.Errorf("ntconfine: WritePaths entry %s would let the worker change %s, which runs outside the sandbox and is also mounted at %s", e.path, f.path, link)
+				return fmt.Errorf("ntconfine: WritePaths entry %s would let the worker %s, which runs outside the sandbox and is also mounted at %s", e.path, f.harm, link)
 			}
 			if link != "" {
-				return fmt.Errorf("ntconfine: WritePaths entry %s would let the worker change %s, which runs outside the sandbox, through its hard link %s", e.path, search[which].path, link)
+				return fmt.Errorf("ntconfine: WritePaths entry %s would let the worker %s, which runs outside the sandbox, through its hard link %s", e.path, search[which].harm, link)
 			}
 		}
 	}
 	return nil
+}
+
+// resolveOrDirectoryLeft resolves the symbolic links in file. If nothing is
+// at file, it returns instead the deepest directory above it that exists,
+// resolved, and gone as true. A symbolic link whose target is missing is not
+// "nothing": where it leads cannot be examined, and that is an error.
+func resolveOrDirectoryLeft(file string) (resolved string, gone bool, err error) {
+	resolved, err = filepath.EvalSymlinks(file)
+	if err == nil || !errors.Is(err, fs.ErrNotExist) {
+		return resolved, false, err
+	}
+	for name := file; ; {
+		if _, lerr := os.Lstat(name); lerr == nil {
+			if name == file {
+				return "", false, err // a link to nothing
+			}
+			resolved, err = filepath.EvalSymlinks(name)
+			return resolved, true, err
+		} else if !errors.Is(lerr, fs.ErrNotExist) {
+			return "", false, lerr
+		}
+		parent := filepath.Dir(name)
+		if parent == name {
+			return "", false, err
+		}
+		name = parent
+	}
 }
 
 // hardLinkUnder looks under root for another name of any of targets: a hard
@@ -179,17 +218,12 @@ func hardLinkUnder(root string, targets []os.FileInfo) (link string, which int, 
 			return err
 		}
 		for i, target := range targets {
-			switch {
-			case d.IsDir():
-				if sameDevice(info, target) {
-					return nil
-				}
-			case os.SameFile(info, target):
+			if os.SameFile(info, target) {
 				link, which = path, i
 				return fs.SkipAll
 			}
 		}
-		if d.IsDir() {
+		if d.IsDir() && !slices.ContainsFunc(targets, func(target os.FileInfo) bool { return sameDevice(info, target) }) {
 			return fs.SkipDir
 		}
 		return nil

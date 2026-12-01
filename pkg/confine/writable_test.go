@@ -85,7 +85,7 @@ func TestCheckOutsideWritePaths(t *testing.T) {
 	}
 
 	if err := (Policy{WritePaths: []string{dir}}).CheckOutsideWritePaths(filepath.Join(dir, "absent")); err == nil {
-		t.Error("a file that does not exist was accepted; it cannot be examined, so it must be an error")
+		t.Error("a file that does not exist was accepted under a write path that covers where it would be")
 	}
 
 }
@@ -203,6 +203,66 @@ func TestStartStageRefusesAnUntrustworthyOrWritableStage(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: %v, want it to say %q", c.name, err, c.want)
+		}
+	}
+}
+
+// A program whose file was removed after it started, as an updater does when
+// it installs the next version and deletes the old one. Nothing is there to
+// rewrite, but a worker that can write where the file was can put one back,
+// and the program's next start would run it. So the directories that are left
+// above it are checked in its place. Failing instead, as this once did, kept
+// such a host from starting any worker that has a write path.
+func TestCheckOutsideWritePathsForAFileThatIsGone(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	versions := filepath.Join(base, "app", "versions")
+	for _, d := range []string{versions, filepath.Join(base, "app", "other"), filepath.Join(base, "project")} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(base, "project", "to-versions")
+	if err := os.Symlink(versions, link); err != nil {
+		t.Fatal(err)
+	}
+	gone := filepath.Join(versions, "1.2", "bin", "app") // 1.2 was removed whole
+	for _, c := range []struct {
+		name  string
+		write []string
+		cover string // the entry the error must name; "" for no error
+	}{
+		{"a project directory elsewhere", []string{filepath.Join(base, "project")}, ""},
+		{"a sibling of the directory that is left", []string{filepath.Join(base, "app", "other")}, ""},
+		{"the removed directory itself, which grants nothing", []string{filepath.Join(versions, "1.2")}, ""},
+		{"the directory that is left", []string{versions}, versions},
+		{"a directory further up", []string{base}, base},
+		{"a symbolic link to the directory that is left", []string{link}, link},
+	} {
+		err := Policy{WritePaths: c.write}.CheckOutsideWritePaths(gone)
+		switch {
+		case c.cover == "" && err != nil:
+			t.Errorf("%s: %v, want no error", c.name, err)
+		case c.cover != "" && (err == nil || !strings.Contains(err.Error(), "entry "+c.cover+" would let the worker put a file at "+gone)):
+			t.Errorf("%s: %v, want an error naming %s and %s", c.name, err, c.cover, gone)
+		}
+	}
+
+	// A symbolic link whose target is missing is not nothing: where it leads
+	// cannot be examined, so the file cannot be shown to be out of reach.
+	dangling := filepath.Join(base, "app", "current")
+	if err := os.Symlink(filepath.Join(versions, "1.2"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	elsewhere := Policy{WritePaths: []string{filepath.Join(base, "project")}}
+	for name, file := range map[string]string{
+		"the file is a link to nothing":          dangling,
+		"a directory above is a link to nothing": filepath.Join(dangling, "bin", "app"),
+	} {
+		if err := elsewhere.CheckOutsideWritePaths(file); err == nil {
+			t.Errorf("%s: accepted, want an error", name)
 		}
 	}
 }

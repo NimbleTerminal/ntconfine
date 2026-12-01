@@ -31,7 +31,10 @@ the parent and child agree on four descriptor conventions:
 
 The spec descriptor is the last one the worker can be given. The stage marks every
 descriptor above it close-on-exec, so one the host left open by mistake does not reach the
-worker. A spec with a field the stage does not know is refused, not ignored: a host must not
+worker. On Linux the worker also finds, above those, one descriptor for each entry of
+`/proc` its policy grants (`Policy.GPU` grants several). Each only names its entry and
+keeps the grant from lapsing when the kernel drops its caches: a worker that closes the
+descriptors it does not know should leave them open. A spec with a field the stage does not know is refused, not ignored: a host must not
 be newer than the stage it launches.
 
 ### `StageSpec` JSON wire format
@@ -326,7 +329,10 @@ Things to know before relying on them:
 - **Changing a file's mode, owner, timestamps or attributes is refused on Linux unless
   `AllowMetadata` is set**, by any route: `chmod`, `touch`, `cp -p`, `install`, and so
   `git init` and a compiler's linker. With it set, the stage is two processes, not one:
-  the one the host started stays outside a mount namespace and waits for the worker.
+  the one the host started stays outside a mount namespace and waits for the worker. It
+  passes on the signals it is sent and ends as the worker ended, so signal it and wait for
+  it as you would the worker. `SIGSTOP` stops it and not the worker, and a signal sent to
+  the whole process group can reach the worker twice.
 - **With `AllowMetadata`, give the worker paths, not descriptors, for files and
   directories.** A file or directory the host opened is on the host's mount, where nothing
   stops the worker changing its mode, times and attributes (and, from a directory, those
@@ -337,7 +343,8 @@ Things to know before relying on them:
 - **With `AllowMetadata` on Linux, a rename or hard link from one `WritePaths` entry to
   another fails** with "invalid cross-device link", as between two filesystems: each entry
   is a mount of its own in the worker's namespace. Within one entry both work. If the
-  worker moves files between two directories, list their common parent instead.
+  worker moves files between two directories, list their common parent; entries inside
+  it may stay listed.
 - **`Policy.GPU` together with `ProxySocket` lets a Linux worker listen on a Unix stream
   socket** under an abstract name, not only on the sequenced-packet kind the NVIDIA
   library uses. If that matters, leave `ProxySocket` unset and pass the worker a connected

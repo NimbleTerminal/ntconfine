@@ -127,7 +127,12 @@ type Helper struct {
 	support   Support
 }
 
-// PID returns the worker process ID.
+// PID returns the ID of the process the host started for the worker. That is
+// the worker itself, but on Linux under Policy.AllowMetadata it is the stage
+// process that waits for the worker outside its namespaces: a signal sent to
+// it is passed on to the worker, and it ends as the worker ended, so it can
+// be signalled and waited for as the worker. SIGSTOP alone stops it and not
+// the worker.
 func (h *Helper) PID() int {
 	if h == nil || h.cmd == nil || h.cmd.Process == nil {
 		return 0

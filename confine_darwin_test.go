@@ -288,10 +288,10 @@ func TestDarwinPolicyPathsNeedNotBePrintable(t *testing.T) {
 	}
 	for _, name := range []string{
 		"plain",
-		"日本　語",                  // ideographic space
-		"no break",              // no-break space
-		"\U0001F468‍\U0001F469", // zero-width joiner
-		"soft­hyphen",
+		"日本\u3000語",                  // ideographic space
+		"no\u00a0break",              // no-break space
+		"\U0001F468\u200d\U0001F469", // zero-width joiner
+		"soft\u00adhyphen",
 		`quo"te`,
 		`back\slash`,
 	} {

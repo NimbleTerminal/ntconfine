@@ -150,7 +150,15 @@ type Policy struct {
 	// the worker's user appear to belong to "nobody". Each WritePaths
 	// entry is a mount of its own there, so a rename or a hard link from
 	// one entry to another fails as it does between filesystems (EXDEV);
-	// within one entry both work.
+	// within one entry both work, and an entry inside another is part of
+	// that one.
+	//
+	// The process the host started is then a second stage process, which
+	// stays outside the namespace and waits for the worker. It passes on
+	// the signals it is sent and ends as the worker ended, by the same
+	// exit status or the same signal. SIGSTOP stops it and not the worker,
+	// and a signal sent to the whole process group can reach the worker
+	// twice.
 	//
 	// The read-only mounts do not cover a file or directory the host
 	// opened: the stage does not start a worker that inherits one (in

@@ -15,9 +15,12 @@ package ntconfine
 //
 // A Go program cannot enter a user namespace once it is running (it is
 // already multi-threaded), so the stage starts itself again inside a new
-// user and mount namespace and stays behind only to pass on the exit status:
+// user and mount namespace and stays behind. The host started the outer
+// stage and holds its process ID, so the outer stage stands in for the
+// worker: it passes on the signals it is sent, and ends as the worker ended.
 //
-//	outer stage: starts the inner stage in the namespaces, waits, exits
+//	outer stage: starts the inner stage in the namespaces, passes signals
+//	             on to it, waits, and exits or dies as it did
 //	inner stage: makes the mounts read-only, gives up the capability it
 //	             needed for that, then locks down and becomes the worker
 //	             exactly as a stage without this does
@@ -29,6 +32,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -55,12 +59,15 @@ const (
 	stageProbeToken = "probe:metadata"
 
 	sysMountSetattr = 442
-	atRecursive     = 0x8000
-	mountAttrRdonly = 0x1
-	msBind          = 0x1000
-	msRec           = 0x4000
-	msPrivate       = 1 << 18
-	stRdonly        = 0x1
+	// The same numbers on amd64 and arm64.
+	sysPidfdSendSignal = 424
+	sysPidfdOpen       = 434
+	atRecursive        = 0x8000
+	mountAttrRdonly    = 0x1
+	msBind             = 0x1000
+	msRec              = 0x4000
+	msPrivate          = 1 << 18
+	stRdonly           = 0x1
 
 	// The filesystems that hold a pipe made by pipe(2) and a socket: such a
 	// descriptor names no file anyone else can reach.
@@ -156,10 +163,11 @@ func inStageNamespace() bool {
 }
 
 // runInNamespace starts this program again, with the same arguments, inside
-// a new user and mount namespace, sends it the spec, waits for it and exits
-// with its status. token is the argument that carried the spec; it is
-// replaced by the descriptor the inner stage reads the spec from. It returns
-// only on failure. workerFD, if not negative, is the worker binary as
+// a new user and mount namespace, sends it the spec, passes on the signals
+// this process is sent, waits for it, and ends as it ended: with its exit
+// status, or by the signal that killed it. token is the argument that
+// carried the spec; it is replaced by the descriptor the inner stage reads
+// the spec from. It returns only on failure. workerFD, if not negative, is the worker binary as
 // pinWorkerBinary opened it; the inner stage inherits it at the same number.
 func runInNamespace(args []string, token, encodedSpec string, workerFD int) error {
 	exe, err := os.Executable()
@@ -201,6 +209,11 @@ func runInNamespace(args []string, token, encodedSpec string, workerFD int) erro
 		env = append(env, fmt.Sprintf("%s=%d", stageWorkerFDEnv, workerFD))
 	}
 	uid, gid := os.Getuid(), os.Getgid()
+	// From here a signal sent to this process is the worker's. Catching
+	// starts before the worker exists, so that none is lost; a signal that
+	// arrives first waits in the channel.
+	sent := make(chan os.Signal, 64)
+	signal.Notify(sent, signalsToPassOn()...)
 	// Pdeathsig follows the thread that forked, so stay on it.
 	runtime.LockOSThread()
 	pid, err := syscall.ForkExec(exe, argv, &syscall.ProcAttr{
@@ -229,8 +242,21 @@ func runInNamespace(args []string, token, encodedSpec string, workerFD int) erro
 	}
 	_ = syscall.Close(p[1])
 	// Hold nothing of the worker's: its connection to the host must close
-	// when the worker ends, not when this process does.
+	// when the worker ends, and each of its streams when the worker closes
+	// it, not when this process does.
 	closeWorkerDescriptors()
+	detachStandardStreams()
+	// A descriptor for the inner stage, so that a signal passed on after it
+	// has been waited for cannot reach another process given its number.
+	pidfd, _, errno := syscall.Syscall(sysPidfdOpen, uintptr(pid), 0, 0)
+	if errno != 0 {
+		os.Exit(1)
+	}
+	go func() {
+		for sig := range sent {
+			_, _, _ = syscall.Syscall6(sysPidfdSendSignal, pidfd, uintptr(sig.(syscall.Signal)), 0, 0, 0, 0)
+		}
+	}()
 	for {
 		var ws syscall.WaitStatus
 		_, err := syscall.Wait4(pid, &ws, 0, nil)
@@ -243,9 +269,76 @@ func runInNamespace(args []string, token, encodedSpec string, workerFD int) erro
 		case ws.Exited():
 			os.Exit(ws.ExitStatus())
 		case ws.Signaled():
+			dieBySignal(ws.Signal())
 			os.Exit(128 + int(ws.Signal()))
 		}
 	}
+}
+
+// signalsToPassOn returns the signals the outer stage catches and sends on
+// to the worker: every one a process can catch, but
+//   - SIGCHLD, which is news of the worker itself, and SIGURG, which the Go
+//     runtime sends its own threads;
+//   - a signal this process was started ignoring (as under nohup). Catching
+//     it would stop ignoring it, and the worker, which inherits that, is
+//     to ignore it too.
+//
+// SIGKILL and SIGSTOP cannot be caught. SIGKILL ends this process and, by
+// Pdeathsig, the worker with it. SIGSTOP stops this process only.
+func signalsToPassOn() []os.Signal {
+	var pass []os.Signal
+	for n := syscall.Signal(1); n < 65; n++ {
+		switch n {
+		case syscall.SIGKILL, syscall.SIGSTOP, syscall.SIGCHLD, syscall.SIGURG, 32, 33: // 32 and 33 are the C library's own
+			continue
+		}
+		if !signal.Ignored(n) {
+			pass = append(pass, n)
+		}
+	}
+	return pass
+}
+
+// detachStandardStreams points the outer stage's standard input, output and
+// error at /dev/null. They are the worker's: held here as well, a stream the
+// worker closed would stay open for the host until the worker exited.
+func detachStandardStreams() {
+	null, err := syscall.Open("/dev/null", syscall.O_RDWR|syscall.O_CLOEXEC, 0)
+	for fd := 0; fd < 3; fd++ {
+		if err != nil {
+			_ = syscall.Close(fd)
+		} else if null != fd {
+			_ = syscall.Dup3(null, fd, 0)
+		}
+	}
+	if err == nil && null > 2 {
+		_ = syscall.Close(null)
+	}
+}
+
+// dieBySignal ends this process by sig, as the kernel would have: the host,
+// waiting for this process in the worker's place, then sees what happened to
+// the worker. It returns only if that did not work.
+//
+// The Go runtime has a handler of its own for every signal, and would print
+// a traceback for some. The signal's action is therefore set back to the
+// default with the system call itself, the signal unblocked for this thread
+// and sent to it. No core file is written: this process is not the one that
+// failed.
+func dieBySignal(sig syscall.Signal) {
+	runtime.LockOSThread()
+	_ = syscall.Setrlimit(syscall.RLIMIT_CORE, &syscall.Rlimit{})
+	// struct sigaction as the kernel has it on amd64 and arm64; all zero is
+	// SIG_DFL with no flags and an empty mask.
+	var action struct {
+		handler, flags, restorer uintptr
+		mask                     uint64
+	}
+	const sigUnblock, setSize = 1, 8
+	_, _, _ = syscall.RawSyscall6(syscall.SYS_RT_SIGACTION, uintptr(sig), uintptr(unsafe.Pointer(&action)), 0, setSize, 0, 0)
+	set := uint64(1) << (uint(sig) - 1)
+	_, _, _ = syscall.RawSyscall6(syscall.SYS_RT_SIGPROCMASK, sigUnblock, uintptr(unsafe.Pointer(&set)), 0, setSize, 0, 0)
+	_ = syscall.Tgkill(os.Getpid(), syscall.Gettid(), sig)
 }
 
 func writeAllFD(fd int, s string) error {
@@ -303,6 +396,59 @@ func mountSetattr(path string, set, clr uint64, recursive bool) error {
 	return nil
 }
 
+// bindsNeeded returns those of paths, each resolved and existing, that need a
+// bind mount of their own to be writable: all but a path that lies inside
+// another of them on the same mount, which the other's bind already covers,
+// and a path given twice. Bound as well, the inner directory would be a
+// mount point in the worker's namespace: it could not be renamed or removed,
+// and nothing could be moved or linked across its edge. A path inside another
+// but on a filesystem mounted there keeps its bind, since the outer one's
+// does not make that filesystem writable. So does a path whose mount cannot
+// be told, which mountID reports as false.
+func bindsNeeded(paths []string, mountID func(path string) (int, bool)) []string {
+	var needed []string
+	for i, p := range paths {
+		id, known := mountID(p)
+		covered := false
+		for j, q := range paths {
+			switch {
+			case i == j:
+			case p == q:
+				covered = covered || j < i
+			case known && strings.HasPrefix(p, strings.TrimSuffix(q, "/")+"/"):
+				if outer, ok := mountID(q); ok && outer == id {
+					covered = true
+				}
+			}
+		}
+		if !covered {
+			needed = append(needed, p)
+		}
+	}
+	return needed
+}
+
+// mountIDOfPath returns the ID of the mount that holds path, as the kernel
+// gives it for a descriptor that only names the file.
+func mountIDOfPath(path string) (int, bool) {
+	fd, err := syscall.Open(path, oPath|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return 0, false
+	}
+	defer func() { _ = syscall.Close(fd) }()
+	data, err := os.ReadFile("/proc/self/fdinfo/" + strconv.Itoa(fd))
+	if err != nil {
+		return 0, false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if v, ok := strings.CutPrefix(line, "mnt_id:"); ok {
+			id, err := strconv.Atoi(strings.TrimSpace(v))
+			return id, err == nil
+		}
+	}
+	return 0, false
+}
+
 func readOnly(path string) (bool, error) {
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(path, &st); err != nil {
@@ -334,7 +480,7 @@ func makeMountsReadOnly(writable []string, keepProc bool) error {
 	if err := syscall.Mount("", "/", "", msRec|msPrivate, ""); err != nil {
 		return refused("cannot make the mounts private", err)
 	}
-	var binds []string
+	var existing []string
 	for _, p := range writable {
 		if resolved, err := filepath.EvalSymlinks(p); err == nil {
 			p = resolved
@@ -342,10 +488,15 @@ func makeMountsReadOnly(writable []string, keepProc bool) error {
 		if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
 			continue // as with Landlock, a path that does not exist grants nothing
 		}
+		existing = append(existing, p)
+	}
+	// Which need a mount is decided before any is made: each bind changes
+	// which mount the paths under it are on.
+	binds := bindsNeeded(existing, mountIDOfPath)
+	for _, p := range binds {
 		if err := syscall.Mount(p, p, "", msBind|msRec, ""); err != nil {
 			return refused("cannot bind "+p, err)
 		}
-		binds = append(binds, p)
 	}
 	if err := mountSetattr("/", mountAttrRdonly, 0, true); err != nil {
 		return refused("cannot make the mounts read-only", err)

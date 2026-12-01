@@ -171,7 +171,17 @@ type ruleset struct {
 	fd     int
 	mask   uint64
 	scoped uint64
+	// pins holds a descriptor for each entry of the proc filesystem that
+	// has a rule; see keepPins.
+	pins []int
 }
+
+// procSuperMagic is the proc filesystem's type, and procRootIno the inode
+// number of its root directory.
+const (
+	procSuperMagic = 0x9fa0
+	procRootIno    = 1
+)
 
 func newRuleset(denyNet bool) (*ruleset, error) {
 	abi := min(landlockABI(), len(fsMaskForABI)-1)
@@ -221,7 +231,12 @@ func (r *ruleset) add(path string, access uint64) error {
 	if err != nil {
 		return fmt.Errorf("landlock open %s: %w", path, err)
 	}
-	defer func() { _ = syscall.Close(fd) }()
+	pinned := false
+	defer func() {
+		if !pinned {
+			_ = syscall.Close(fd)
+		}
+	}()
 	var st syscall.Stat_t
 	if err := syscall.Fstat(fd, &st); err != nil {
 		return err
@@ -233,6 +248,57 @@ func (r *ruleset) add(path string, access uint64) error {
 	_, _, errno := syscall.Syscall6(sysLandlockAddRule, uintptr(r.fd), landlockRulePathBeneath, uintptr(unsafe.Pointer(&attr)), 0, 0, 0)
 	if errno != 0 {
 		return fmt.Errorf("landlock add %s: %w", path, errno)
+	}
+	// A rule is tied to the file it was made for, and the proc filesystem
+	// makes a file anew each time the kernel has dropped it from its cache.
+	// The descriptor keeps this one in the cache. The root of the
+	// filesystem needs none: its mount keeps it.
+	var fs syscall.Statfs_t
+	if err := syscall.Fstatfs(fd, &fs); err == nil && fs.Type == procSuperMagic && st.Ino != procRootIno {
+		r.pins = append(r.pins, fd)
+		pinned = true
+	}
+	return nil
+}
+
+// keepPins leaves open, for the worker to inherit, the descriptor of each
+// entry of the proc filesystem that has a rule. Without it the kernel is
+// free to drop the entry from its cache, as it does when memory is short;
+// the entry it makes next is another file, which the rule does not match,
+// and the worker loses what its policy granted while it runs (seen on Linux
+// 7.0.14 for /proc/cpuinfo and for a file under /proc/self, 2026-12-01).
+// Nothing but the worker lives as long as the worker, so the worker holds
+// them. Each only names its entry (O_PATH): it reads and writes nothing, and
+// opening anything through it is decided by the same rules.
+//
+// They go above every descriptor the worker inherits, and never at 3, where
+// a worker looks for its connection to the host. It must run before
+// restrict, which may deny listing this process's descriptors.
+func (r *ruleset) keepPins() error {
+	if len(r.pins) == 0 {
+		return nil
+	}
+	first := 4
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return fmt.Errorf("ntconfine: list inherited descriptors: %w", err)
+	}
+	for _, e := range entries {
+		fd, err := strconv.Atoi(e.Name())
+		if err != nil || fd < first {
+			continue
+		}
+		if flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETFD, 0); errno == 0 && flags&syscall.FD_CLOEXEC == 0 {
+			first = fd + 1
+		}
+	}
+	for i, pin := range r.pins {
+		kept, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(pin), syscall.F_DUPFD, uintptr(first))
+		if errno != 0 {
+			return fmt.Errorf("ntconfine: keep the policy's %d entries of /proc open for the worker (Policy.MaxOpenFiles must leave room for them): %w", len(r.pins), errno)
+		}
+		_ = syscall.Close(pin)
+		r.pins[i] = int(kept)
 	}
 	return nil
 }
@@ -646,6 +712,9 @@ func runStagePolicy(pol Policy, workerPath string, workerArgs []string, inNamesp
 				return err
 			}
 		}
+	}
+	if err := r.keepPins(); err != nil {
+		return err
 	}
 	// The worker gets no capability, whoever the host runs as: a host
 	// running as root would otherwise hand all of its own to the worker
