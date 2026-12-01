@@ -718,13 +718,22 @@ func TestAStageSwitchedWhileItIsChosenIsNeverRunFromAWritePath(t *testing.T) {
 	}
 	// The stage that must not run leaves a mark, named from its own path
 	// ($0): no path is written into the script, where a space would split it.
-	ran := bad + ".ran"
 	if err := os.WriteFile(bad, []byte("#!/bin/sh\n: > \"$0.ran\"\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	link := filepath.Join(links, "ntconfine-stage")
 	if err := os.Symlink(good, link); err != nil {
 		t.Fatal(err)
+	}
+	// The mark is beside whichever name the stage was run by: its own, or the
+	// link's, were a launch to go through the link.
+	ran := func() bool {
+		for _, name := range []string{bad, link} {
+			if _, err := os.Stat(name + ".ran"); err == nil {
+				return true
+			}
+		}
+		return false
 	}
 	pol := DefaultPolicy(exe)
 	pol.WritePaths = []string{inside}
@@ -780,7 +789,7 @@ func TestAStageSwitchedWhileItIsChosenIsNeverRunFromAWritePath(t *testing.T) {
 			} else {
 				yes++
 			}
-			if _, err := os.Stat(ran); err == nil {
+			if ran() {
 				t.Fatalf("MetadataAvailable ran the stage inside the write path %s", inside)
 			}
 		}

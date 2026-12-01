@@ -2242,7 +2242,12 @@ mod tests {
         // ($0): no path is written into the script, where a space would
         // split it.
         script(&bad, "#!/bin/sh\n: > \"$0.ran\"\n");
-        let ran = inside.join("ntconfine-stage.ran");
+        // The mark is beside whichever name the stage was run by: its own, or
+        // the link's, were a launch to go through the link.
+        let marks = [
+            inside.join("ntconfine-stage.ran"),
+            links.join("ntconfine-stage.ran"),
+        ];
         let link = links.join("ntconfine-stage");
         std::os::unix::fs::symlink(&good, &link).unwrap();
         let mut pol = Policy::default();
@@ -2278,7 +2283,7 @@ mod tests {
                 }
                 Err(_) => refused += 1,
             }
-            ran_it = ran.exists();
+            ran_it = marks.iter().any(|m| m.exists());
         }
         stop.store(true, Ordering::Relaxed);
         switcher.join().unwrap();
