@@ -42,7 +42,7 @@ import (
 // A caller that resolves the path itself, to run the file, gives what it
 // resolved to as well, and runs that. A link on the way can be repointed
 // between two looks at the name (an updater moving "current" to the next
-// release), and the file that runs must be one this check was given.
+// release), and the path that is run must be one this check was given.
 //
 // A file that is not there, such as the executable of a program whose file
 // was removed after it started, has nothing to change. A worker that can

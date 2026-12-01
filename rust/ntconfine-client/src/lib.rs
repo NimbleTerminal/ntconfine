@@ -231,7 +231,7 @@ fn verify_binary(path: &Path) -> io::Result<std::path::PathBuf> {
 /// A caller that resolves the path itself, to run the file, gives what it
 /// resolved to as well, and runs that. A link on the way can be repointed
 /// between two looks at the name (an updater moving "current" to the next
-/// release), and the file that runs must be one this check was given.
+/// release), and the path that is run must be one this check was given.
 fn check_outside_write_paths(
     write_paths: &[String],
     files: &[std::path::PathBuf],
@@ -1103,9 +1103,9 @@ pub fn start_stage_in(
             "ntconfine: stage_path is required",
         ));
     }
-    // The file that will be run, as it resolved just now, and the stage as it
+    // The path that will be run, as it resolved just now, and the stage as it
     // was named, for the links on the way to it. The name is not trusted to
-    // lead to that file still: a link on the way can be repointed at any
+    // lead to that path still: a link on the way can be repointed at any
     // moment, and checking only where it leads now would let a stage that no
     // check has seen run from inside a write path.
     let configured = stage_path.to_path_buf();
@@ -2230,16 +2230,19 @@ mod tests {
         for d in [&outside, &inside, &links] {
             std::fs::create_dir(d).unwrap();
         }
-        let ran = base.join("ran");
-        let script = |path: &Path, body: String| {
+        let script = |path: &Path, body: &str| {
             std::fs::write(path, body).unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         };
         let good = outside.join("ntconfine-stage");
         let bad = inside.join("ntconfine-stage");
         // The stage that may run reads its spec to the end, as a stage does.
-        script(&good, "#!/bin/sh\ncat <&4 >/dev/null\n".to_string());
-        script(&bad, format!("#!/bin/sh\n: > {}\n", ran.display()));
+        script(&good, "#!/bin/sh\ncat <&4 >/dev/null\n");
+        // The stage that must not run leaves a mark, named from its own path
+        // ($0): no path is written into the script, where a space would
+        // split it.
+        script(&bad, "#!/bin/sh\n: > \"$0.ran\"\n");
+        let ran = inside.join("ntconfine-stage.ran");
         let link = links.join("ntconfine-stage");
         std::os::unix::fs::symlink(&good, &link).unwrap();
         let mut pol = Policy::default();

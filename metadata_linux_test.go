@@ -576,10 +576,11 @@ func TestTheStageIsNotRunBeforeItsWritePathsAreChecked(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A stage that leaves a mark when it is run, in a directory the policy
-	// makes writable.
-	ran := filepath.Join(dir, "ran")
+	// makes writable. The mark is named from the script's own path ($0), so
+	// that no path is written into the script, where a space would split it.
 	stage := filepath.Join(dir, "ntconfine-stage")
-	if err := os.WriteFile(stage, []byte("#!/bin/sh\n: > "+ran+"\nexit 1\n"), 0o755); err != nil {
+	ran := stage + ".ran"
+	if err := os.WriteFile(stage, []byte("#!/bin/sh\n: > \"$0.ran\"\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	pol := DefaultPolicy(exe)
@@ -656,9 +657,10 @@ func TestMetadataAvailableRefusesBeforeItRunsTheStage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ran := filepath.Join(dir, "ran")
+	// The mark is named from the script's own path, as above.
 	stage := filepath.Join(dir, "ntconfine-stage")
-	if err := os.WriteFile(stage, []byte("#!/bin/sh\n: > "+ran+"\nexit 1\n"), 0o755); err != nil {
+	ran := stage + ".ran"
+	if err := os.WriteFile(stage, []byte("#!/bin/sh\n: > \"$0.ran\"\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	pol := DefaultPolicy(exe)
@@ -709,13 +711,15 @@ func TestAStageSwitchedWhileItIsChosenIsNeverRunFromAWritePath(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	ran := filepath.Join(base, "ran")
 	good := filepath.Join(outside, "ntconfine-stage")
 	bad := filepath.Join(inside, "ntconfine-stage")
 	if err := os.WriteFile(good, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(bad, []byte("#!/bin/sh\n: > "+ran+"\nexit 0\n"), 0o755); err != nil {
+	// The stage that must not run leaves a mark, named from its own path
+	// ($0): no path is written into the script, where a space would split it.
+	ran := bad + ".ran"
+	if err := os.WriteFile(bad, []byte("#!/bin/sh\n: > \"$0.ran\"\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	link := filepath.Join(links, "ntconfine-stage")

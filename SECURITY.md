@@ -147,8 +147,8 @@ executables:
      (`TestStartRefusesAPolicyThatCouldRepointTheStage`, macOS 27.2 and
      Linux 7.0.14, 2026-12-01). A link can also be repointed while a worker
      is being started, by an updater moving `current` to the next release.
-     So the clients resolve the name once, check the file it resolved to as
-     well as the name, and run that file: before, the name was resolved
+     So the clients resolve the name once, check the path it resolved to as
+     well as the name, and run that path: before, the name was resolved
      once to check it and again to run it, and when the link changed in
      between, a stage inside a write path was run, by the launch and by
      the probe for `AllowMetadata`
@@ -156,7 +156,11 @@ executables:
      `TestAStageSwitchedWhileItIsStartedIsNeverRunFromAWritePath`, and the
      Rust client's test of the same name; each switches the link in a loop
      while it starts workers, for two seconds; Linux 7.0.14, and macOS 27.2
-     for the Go client in `pkg/confine`, 2026-12-01). The stage, checking
+     for the Go client in `pkg/confine`, 2026-12-01). What is kept between
+     the check and the launch is that path, not the file: a file put there
+     in between is the one that runs. A worker cannot put one there under a
+     policy that passed the check; whoever else can write there can. The
+     stage, checking
      itself, knows only its resolved path: **a host in another language,
      which has no client to do this, must keep the links to its stage out
      of `WritePaths` itself.**

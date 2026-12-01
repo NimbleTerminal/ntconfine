@@ -117,12 +117,14 @@ minor version.
 - **A policy whose `WritePaths` reach the stage binary or the host's executable is
   refused**: the binary itself, or any directory above it, whatever it is called, and
   likewise each symbolic link on the path the stage is named by, whether configured or
-  found beside the host. The stage that runs is the file that was checked: its name is
-  resolved once, so a link repointed while a worker starts (an updater moving `current`)
-  cannot put a stage that was not checked in its place. The host is checked as the system
-  reports its executable, which on Linux is the file with every link already resolved: a
-  link the host is *started* through is not known to the library (see "Known and not
-  closed"). So is a
+  found beside the host. The stage is run by the resolved path that was checked: its name
+  is resolved once, so a link repointed while a worker starts (an updater moving
+  `current`) cannot lead the launch to a path that was not checked. It is the path that
+  is kept, not the file: a file put at that path before it runs is what runs, which a
+  worker under a policy that passed cannot do. The host is checked as the system reports
+  its executable, which on Linux is the file with every link already resolved: a link the
+  host is *started* through is not known to the library (see "Known and not closed"). So
+  is a
   policy with a write path that holds another hard link to one of those binaries, when the
   binary is yours; a link anywhere else, such as the one `cargo build` leaves, is not
   counted. A binary that is no longer there, such as that of a host whose updater removed

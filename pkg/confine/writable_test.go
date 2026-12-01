@@ -348,14 +348,16 @@ func TestAStageSwitchedWhileItIsStartedIsNeverRunFromAWritePath(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	ran := filepath.Join(base, "ran")
 	good := filepath.Join(outside, "ntconfine-stage")
 	bad := filepath.Join(inside, "ntconfine-stage")
 	// The stage that may run reads its spec to the end, as a stage does.
 	if err := os.WriteFile(good, []byte("#!/bin/sh\ncat <&4 >/dev/null\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(bad, []byte("#!/bin/sh\n: > "+ran+"\n"), 0o755); err != nil {
+	// The stage that must not run leaves a mark, named from its own path
+	// ($0): no path is written into the script, where a space would split it.
+	ran := bad + ".ran"
+	if err := os.WriteFile(bad, []byte("#!/bin/sh\n: > \"$0.ran\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	link := filepath.Join(links, "ntconfine-stage")

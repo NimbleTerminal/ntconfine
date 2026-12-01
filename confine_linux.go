@@ -383,6 +383,10 @@ func stageIsSelf(stagePath string) bool {
 // moving "current" to the next release), and a second look could find a
 // stage that no check has seen, inside a write path. The name is checked
 // besides, for the links it leads through as they are now.
+//
+// What is returned is a path, not an open file: a file put at that path
+// before it is run is the one that runs. A worker cannot put one there under
+// a policy this has passed; whoever else can write there can.
 func stageSelected(cfg HelperConfig) (string, error) {
 	named, err := stageNamed(cfg)
 	if err != nil {
