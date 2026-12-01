@@ -38,6 +38,10 @@ import (
 // there, and cannot link a file from outside its write paths into them.
 // Build tools leave such links (cargo links target/debug/<name> to its copy
 // under deps).
+//
+// The same search is made for a file whose mount the mount table does not
+// show, since the table then cannot give its other paths: a program in a
+// chroot whose root directory is not a mount point is such a file.
 func (p Policy) CheckOutsideWritePaths(files ...string) error {
 	type examined struct {
 		path string
@@ -57,7 +61,13 @@ func (p Policy) CheckOutsideWritePaths(files ...string) error {
 	if len(entries) == 0 {
 		return nil
 	}
-	var linked []examined // the files that have another hard link somewhere
+	// The files to search the write paths for: those that have another hard
+	// link somewhere, and those whose other paths the mount table cannot give.
+	type sought struct {
+		examined
+		hardLinked bool
+	}
+	var search []sought
 	for _, file := range files {
 		resolved, err := filepath.EvalSymlinks(file)
 		if err != nil {
@@ -68,7 +78,7 @@ func (p Policy) CheckOutsideWritePaths(files ...string) error {
 			return fmt.Errorf("ntconfine: examine %s: %w", resolved, err)
 		}
 		// The file's own path, and any other the mount table gives it.
-		again, err := mountedAgainAt(resolved, info)
+		again, placed, err := mountedAgainAt(resolved, info)
 		if err != nil {
 			return err
 		}
@@ -94,16 +104,16 @@ func (p Policy) CheckOutsideWritePaths(files ...string) error {
 				dir = parent
 			}
 		}
-		if ownHardLinked(info) {
-			linked = append(linked, examined{resolved, info})
+		if hardLinked := ownHardLinked(info); hardLinked || !placed {
+			search = append(search, sought{examined{resolved, info}, hardLinked})
 		}
 	}
-	if len(linked) == 0 {
+	if len(search) == 0 {
 		return nil
 	}
-	infos := make([]os.FileInfo, len(linked))
-	for i, l := range linked {
-		infos[i] = l.info
+	infos := make([]os.FileInfo, len(search))
+	for i, f := range search {
+		infos[i] = f.info
 	}
 	for _, e := range entries {
 		// The entry, and the mounts below it: the search does not enter a
@@ -120,22 +130,28 @@ func (p Policy) CheckOutsideWritePaths(files ...string) error {
 		for _, root := range roots {
 			link, which, err := hardLinkUnder(root, infos)
 			if err != nil {
-				return fmt.Errorf("ntconfine: %s runs outside the sandbox and has more than one hard link, and WritePaths entry %s could not be searched for another: %w", linked[0].path, e.path, err)
+				if f := search[0]; !f.hardLinked {
+					return fmt.Errorf("ntconfine: %s runs outside the sandbox and the mount table does not show its mount, and WritePaths entry %s could not be searched for it: %w", f.path, e.path, err)
+				}
+				return fmt.Errorf("ntconfine: %s runs outside the sandbox and has more than one hard link, and WritePaths entry %s could not be searched for another: %w", search[0].path, e.path, err)
+			}
+			if f := search[which]; link != "" && !f.hardLinked {
+				return fmt.Errorf("ntconfine: WritePaths entry %s would let the worker change %s, which runs outside the sandbox and is also mounted at %s", e.path, f.path, link)
 			}
 			if link != "" {
-				return fmt.Errorf("ntconfine: WritePaths entry %s would let the worker change %s, which runs outside the sandbox, through its hard link %s", e.path, linked[which].path, link)
+				return fmt.Errorf("ntconfine: WritePaths entry %s would let the worker change %s, which runs outside the sandbox, through its hard link %s", e.path, search[which].path, link)
 			}
 		}
 	}
 	return nil
 }
 
-// hardLinkUnder looks under root for a hard link to any of targets. It
-// returns the link's path and the index of its target, or "" if there is
-// none. A link is on its file's own filesystem, so a directory on another is
-// not entered. A directory that cannot be read is an error, since it cannot
-// be shown to hold no link; a name that goes away while it is examined is
-// not.
+// hardLinkUnder looks under root for another name of any of targets: a hard
+// link, or the file itself in another mount of its filesystem. It returns
+// that path and the index of its target, or "" if there is none. Either is
+// on the file's own filesystem, so a directory on another is not entered. A
+// directory that cannot be read is an error, since it cannot be shown to
+// hold none; a name that goes away while it is examined is not.
 func hardLinkUnder(root string, targets []os.FileInfo) (link string, which int, err error) {
 	gone := func(err error) bool { return errors.Is(err, fs.ErrNotExist) }
 	root, err = filepath.EvalSymlinks(root)

@@ -118,7 +118,14 @@ executables:
      and a file in it then has a path under each. Every such path is
      checked, from the mount table. Before that was done, a worker whose
      write path held the binary's volume by a second mount rewrote the
-     binary (Linux 7.0.14, 2026-11-27).
+     binary (Linux 7.0.14, 2026-11-27). Which mount holds the binary is
+     asked of the kernel, not read from the table: the table also lists a
+     mount that a later one has hidden, at a path that now names a
+     directory of the later one, and taking that for the binary's mount
+     passed such a policy (Linux 7.0.14, 2026-11-29). Where the table does
+     not show the binary's mount at all, as for a program in a chroot whose
+     root directory is not a mount point, the write paths are searched for
+     the binary itself, as they are for a hard link.
    - A file with a second hard link can be changed through that link. For
      a binary owned by this user that has one, every write path on the
      binary's filesystem is searched, and the policy is refused if a link is

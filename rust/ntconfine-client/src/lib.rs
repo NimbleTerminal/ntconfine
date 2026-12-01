@@ -206,6 +206,10 @@ fn verify_binary(path: &Path) -> io::Result<std::path::PathBuf> {
 /// outside every write path is no risk: a worker cannot write there, and
 /// cannot link a file from outside its write paths into them. Cargo leaves
 /// such a link (`target/debug/<name>` and its copy under `deps`).
+///
+/// The same search is made for a file whose mount the mount table does not
+/// show, since the table then cannot give its other paths: a program in a
+/// chroot whose root directory is not a mount point is such a file.
 fn check_outside_write_paths(
     write_paths: &[String],
     files: &[std::path::PathBuf],
@@ -233,14 +237,18 @@ fn check_outside_write_paths(
         )
     };
     let euid = unsafe { geteuid() };
-    // The files that have another hard link somewhere, by device and inode.
-    let mut linked = Vec::new();
+    // The files to search the write paths for, by device and inode: those
+    // that have another hard link somewhere (marked), and those whose other
+    // paths the mount table cannot give.
+    let mut search = Vec::new();
     for file in files {
         let resolved = std::fs::canonicalize(file).map_err(|e| examine("resolve", file, e))?;
         let meta = std::fs::metadata(&resolved).map_err(|e| examine("examine", &resolved, e))?;
         // The file's own path, and any other the mount table gives it.
         let mut names = vec![resolved.clone()];
-        names.extend(mounted_again_at(&resolved, meta.dev(), meta.ino())?);
+        let again = mounted_again_at(&resolved, meta.dev(), meta.ino())?;
+        let placed = again.is_some();
+        names.extend(again.unwrap_or_default());
         for name in &names {
             for dir in name.ancestors() {
                 let meta = std::fs::metadata(dir).map_err(|e| examine("examine", dir, e))?;
@@ -260,14 +268,15 @@ fn check_outside_write_paths(
                 }
             }
         }
-        if meta.nlink() > 1 && meta.uid() == euid {
-            linked.push((resolved, meta.dev(), meta.ino()));
+        let hard_linked = meta.nlink() > 1 && meta.uid() == euid;
+        if hard_linked || !placed {
+            search.push((resolved, meta.dev(), meta.ino(), hard_linked));
         }
     }
-    if linked.is_empty() {
+    if search.is_empty() {
         return Ok(());
     }
-    let targets: Vec<(u64, u64)> = linked.iter().map(|(_, dev, ino)| (*dev, *ino)).collect();
+    let targets: Vec<(u64, u64)> = search.iter().map(|(_, dev, ino, _)| (*dev, *ino)).collect();
     for (w, _, _) in &entries {
         // The entry, and the mounts below it: the search does not enter a
         // directory of another filesystem, and a mount of the file's own may
@@ -280,20 +289,33 @@ fn check_outside_write_paths(
             match hard_link_under(root, &targets) {
                 Ok(None) => {}
                 Ok(Some((link, which))) => {
+                    let (file, _, _, hard_linked) = &search[which];
+                    let how = if *hard_linked {
+                        ", through its hard link"
+                    } else {
+                        " and is also mounted at"
+                    };
                     return Err(invalid_input(format!(
-                        "ntconfine: write_paths entry {w} would let the worker change {}, which runs outside the sandbox, through its hard link {}",
-                        linked[which].0.display(),
+                        "ntconfine: write_paths entry {w} would let the worker change {}, which runs outside the sandbox{how} {}",
+                        file.display(),
                         link.display()
-                    )))
+                    )));
                 }
                 Err(e) => {
+                    let (file, _, _, hard_linked) = &search[0];
+                    let why = if *hard_linked {
+                        "has more than one hard link, and write_paths entry {w} could not be searched for another"
+                    } else {
+                        "the mount table does not show its mount, and write_paths entry {w} could not be searched for it"
+                    }
+                    .replace("{w}", w);
                     return Err(io::Error::new(
                         e.kind(),
                         format!(
-                            "ntconfine: {} runs outside the sandbox and has more than one hard link, and write_paths entry {w} could not be searched for another: {e}",
-                            linked[0].0.display()
+                            "ntconfine: {} runs outside the sandbox and {why}: {e}",
+                            file.display()
                         ),
-                    ))
+                    ));
                 }
             }
         }
@@ -301,12 +323,13 @@ fn check_outside_write_paths(
     Ok(())
 }
 
-/// One line of `/proc/self/mountinfo`: a filesystem, the directory of it
-/// that is mounted, and where. A filesystem can be mounted more than once,
-/// whole or in part (a bind mount, a volume and a subpath of it in a
-/// container), and a file in it then has a path under each.
+/// One line of `/proc/self/mountinfo`: the mount's ID, a filesystem, the
+/// directory of it that is mounted, and where. A filesystem can be mounted
+/// more than once, whole or in part (a bind mount, a volume and a subpath of
+/// it in a container), and a file in it then has a path under each.
 #[cfg(target_os = "linux")]
 struct Mount {
+    id: u64,
     dev: Vec<u8>,
     root: Vec<u8>,
     point: Vec<u8>,
@@ -320,9 +343,9 @@ fn mount_table() -> io::Result<Vec<Mount>> {
     Ok(parse_mounts(&data))
 }
 
-/// Reads the table as the kernel writes it: the third field of a line is the
-/// filesystem's device, the fourth the mounted directory within it, the
-/// fifth the mount point.
+/// Reads the table as the kernel writes it: the first field of a line is the
+/// mount's ID, the third the filesystem's device, the fourth the mounted
+/// directory within it, the fifth the mount point.
 #[cfg(target_os = "linux")]
 fn parse_mounts(table: &[u8]) -> Vec<Mount> {
     table
@@ -331,10 +354,12 @@ fn parse_mounts(table: &[u8]) -> Vec<Mount> {
             let mut fields = line
                 .split(|c| c.is_ascii_whitespace())
                 .filter(|f| !f.is_empty());
-            let dev = fields.nth(2)?;
+            let id = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+            let dev = fields.nth(1)?;
             let root = fields.next()?;
             let point = fields.next()?;
             Some(Mount {
+                id,
                 dev: dev.to_vec(),
                 root: unescape_mount(root),
                 point: unescape_mount(point),
@@ -391,61 +416,101 @@ fn join_mount(dir: &[u8], rest: &[u8]) -> Vec<u8> {
     }
 }
 
-/// The other paths at which the mount table shows the file at `path`, which
-/// must have no symbolic link in it: one for each further mount of its
-/// filesystem that includes it.
+/// The ID of the mount that holds the file at `path`, a path without
+/// symbolic links whose file has that device and inode. The kernel is asked,
+/// through a descriptor that only names the file (`O_PATH`: nothing is
+/// opened, so a named pipe does not wait and a device is not touched). The
+/// mount table cannot say: it lists a mount that another has hidden like any
+/// other.
 #[cfg(target_os = "linux")]
-fn other_names(mounts: &[Mount], path: &[u8]) -> Vec<Vec<u8>> {
-    // The mount that holds path is the one with the longest mount point
-    // above it and, of two at one point, the later, which covers the other.
-    let mut holds: Option<(&Mount, &[u8])> = None;
-    for m in mounts {
-        if let Some(rest) = below(&m.point, path) {
-            let longer = match holds {
-                None => true,
-                Some((h, _)) => m.point.len() >= h.point.len(),
-            };
-            if longer {
-                holds = Some((m, rest));
-            }
-        }
-    }
-    let Some((holds, rest)) = holds else {
-        return Vec::new();
+fn mount_id_of(path: &Path, dev: u64, ino: u64) -> io::Result<u64> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let find = |e: io::Error| {
+        io::Error::new(
+            e.kind(),
+            format!("ntconfine: find the mount of {}: {e}", path.display()),
+        )
     };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_PATH)
+        .open(path)
+        .map_err(find)?;
+    let meta = file.metadata().map_err(find)?;
+    if meta.dev() != dev || meta.ino() != ino {
+        return Err(io::Error::other(format!(
+            "ntconfine: {} changed while it was examined",
+            path.display()
+        )));
+    }
+    let info =
+        std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).map_err(find)?;
+    info.lines()
+        .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse().ok())
+        .ok_or_else(|| {
+            io::Error::other(format!(
+                "ntconfine: find the mount of {}: the kernel gave no mount ID",
+                path.display()
+            ))
+        })
+}
+
+/// The other paths at which the mount table shows the file at `path`, which
+/// must have no symbolic link in it and be in the mount with that ID: one
+/// for each further mount of its filesystem that includes it. `None` if the
+/// table does not show that mount above `path`, and the file's other names
+/// then cannot be read from it. It does not for a program in a chroot whose
+/// root directory is not a mount point: the mount is mounted above the root,
+/// and the table shows only what is below.
+#[cfg(target_os = "linux")]
+fn other_names(mounts: &[Mount], id: u64, path: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let holds = mounts.iter().rev().find(|m| m.id == id)?;
+    let rest = below(&holds.point, path)?;
     let in_filesystem = join_mount(&holds.root, rest);
-    mounts
-        .iter()
-        .filter(|m| m.dev == holds.dev)
-        .filter_map(|m| below(&m.root, &in_filesystem).map(|r| join_mount(&m.point, r)))
-        .filter(|name| name != path)
-        .collect()
+    Some(
+        mounts
+            .iter()
+            .filter(|m| m.dev == holds.dev)
+            .filter_map(|m| below(&m.root, &in_filesystem).map(|r| join_mount(&m.point, r)))
+            .filter(|name| name != path)
+            .collect(),
+    )
 }
 
 /// The other paths at which the file at `resolved`, a path without symbolic
 /// links, can be reached through another mount of its filesystem. Each is
 /// checked to be that file: a name the mount table gives can be covered by
-/// another mount.
+/// another mount. `None` if the mount table does not show the file's mount,
+/// so that it cannot say.
 #[cfg(target_os = "linux")]
-fn mounted_again_at(resolved: &Path, dev: u64, ino: u64) -> io::Result<Vec<std::path::PathBuf>> {
+fn mounted_again_at(
+    resolved: &Path,
+    dev: u64,
+    ino: u64,
+) -> io::Result<Option<Vec<std::path::PathBuf>>> {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let id = mount_id_of(resolved, dev, ino)?;
     let mounts = mount_table()?;
-    Ok(other_names(&mounts, resolved.as_os_str().as_bytes())
-        .into_iter()
-        .map(|name| std::path::PathBuf::from(std::ffi::OsString::from_vec(name)))
-        .filter(|name| {
-            std::fs::metadata(name)
-                .map(|m| m.dev() == dev && m.ino() == ino)
-                .unwrap_or(false)
-        })
-        .collect())
+    Ok(
+        other_names(&mounts, id, resolved.as_os_str().as_bytes()).map(|names| {
+            names
+                .into_iter()
+                .map(|name| std::path::PathBuf::from(std::ffi::OsString::from_vec(name)))
+                .filter(|name| {
+                    std::fs::metadata(name)
+                        .map(|m| m.dev() == dev && m.ino() == ino)
+                        .unwrap_or(false)
+                })
+                .collect()
+        }),
+    )
 }
 
 /// None: only Linux mounts a filesystem, or part of one, in more than one
 /// place.
 #[cfg(not(target_os = "linux"))]
-fn mounted_again_at(_: &Path, _: u64, _: u64) -> io::Result<Vec<std::path::PathBuf>> {
-    Ok(Vec::new())
+fn mounted_again_at(_: &Path, _: u64, _: u64) -> io::Result<Option<Vec<std::path::PathBuf>>> {
+    Ok(Some(Vec::new()))
 }
 
 /// The mount points below `dir`, a path without symbolic links.
@@ -493,9 +558,10 @@ fn without_deleted_mark(exe: std::path::PathBuf) -> std::path::PathBuf {
     exe
 }
 
-/// Looks under `root` for a hard link to any of `targets`, each a device and
-/// an inode. Returns the link's path and the index of its target. A link is
-/// on its file's own filesystem, so a directory on another is not entered. A
+/// Looks under `root` for another name of any of `targets`, each a device
+/// and an inode: a hard link, or the file itself in another mount of its
+/// filesystem. Returns that path and the index of its target. Either is on
+/// the file's own filesystem, so a directory on another is not entered. A
 /// directory that cannot be read is an error, since it cannot be shown to
 /// hold no link; a name that goes away while it is examined is not.
 fn hard_link_under(
@@ -1178,6 +1244,8 @@ const F_SETFD: c_int = 2;
 const FD_CLOEXEC: c_int = 1;
 #[cfg(target_os = "linux")]
 const O_CLOEXEC: c_int = 0o2000000;
+#[cfg(target_os = "linux")]
+const O_PATH: c_int = 0o10000000;
 const SIGKILL: c_int = 9;
 
 extern "C" {
@@ -1264,7 +1332,9 @@ mod tests {
     /// or in part, so a write path covering any of them covers the file. The
     /// table is as the kernel writes it: a volume mounted whole at `/data`,
     /// one of its directories again at `/opt/app`, one of its files at
-    /// `/run/host`, a name with a space, and a mount that covers another.
+    /// `/run/host`, a name with a space, a mount that covers another, and a
+    /// mount hidden by a later one over its parent. Which mount holds a file
+    /// is the kernel's to say, not the table's.
     #[cfg(target_os = "linux")]
     #[test]
     fn other_names_follow_the_mount_table() {
@@ -1276,52 +1346,82 @@ mod tests {
 34 22 8:3 / /covered rw,relatime - ext4 /dev/sdc1 rw
 35 22 8:4 /sub /covered rw,relatime - ext4 /dev/sdd1 rw
 36 22 8:4 / /whole rw,relatime - ext4 /dev/sdd1 rw
+40 22 8:5 / /mnt/a/b rw,relatime - tmpfs tmpfs rw
+41 22 8:6 / /mnt/a rw,relatime - tmpfs tmpfs rw
+42 22 8:6 / /srv/w/y rw,relatime - tmpfs tmpfs rw
 ";
         let mounts = parse_mounts(table);
-        for (name, path, want) in [
+        for (name, mount, path, want) in [
             (
                 "a directory of the volume mounted again",
+                31,
                 "/opt/app/host",
                 vec!["/data/app/bin/host", "/run/host"],
             ),
             (
                 "the same file from the whole volume",
+                30,
                 "/data/app/bin/host",
                 vec!["/opt/app/host", "/run/host"],
             ),
             (
                 "a file mounted alone",
+                32,
                 "/run/host",
                 vec!["/data/app/bin/host", "/opt/app/host"],
             ),
             (
                 "a file of the volume that is mounted once",
+                30,
                 "/data/other/file",
                 vec![],
             ),
             (
                 "a name that only begins like the mounted directory",
+                30,
                 "/data/app/binary",
                 vec![],
             ),
-            ("a file on the root filesystem", "/usr/bin/host", vec![]),
+            ("a file on the root filesystem", 22, "/usr/bin/host", vec![]),
             (
                 "a name with a space",
+                33,
                 "/mnt/my files/x",
                 vec!["/data/my files/x"],
             ),
             (
-                "under a mount that covers another, the later one counts",
+                "under a mount that covers another",
+                35,
                 "/covered/x",
                 vec!["/whole/sub/x"],
             ),
+            (
+                "in the mount over a hidden mount's parent",
+                41,
+                "/mnt/a/b/host",
+                vec!["/srv/w/y/b/host"],
+            ),
         ] {
-            let mut got: Vec<String> = other_names(&mounts, path.as_bytes())
+            let mut got: Vec<String> = other_names(&mounts, mount, path.as_bytes())
+                .unwrap_or_else(|| panic!("{name}: not placed"))
                 .into_iter()
                 .map(|n| String::from_utf8(n).unwrap())
                 .collect();
             got.sort();
             assert_eq!(got, want, "{name}");
+        }
+        for (name, mount, path) in [
+            ("a mount the table does not list", 99, "/data/app/bin/host"),
+            (
+                "a mount the table has somewhere else",
+                36,
+                "/data/app/bin/host",
+            ),
+        ] {
+            assert!(
+                other_names(&mounts, mount, path.as_bytes()).is_none(),
+                "{name}"
+            );
         }
     }
 
@@ -1412,6 +1512,255 @@ mod tests {
             assert!(msg.contains(&s(&deep)), "{msg}");
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A mount can be hidden: one filesystem mounted at a directory, then
+    /// another over that directory's parent. The mount table still lists the
+    /// first, at a path that now names a directory of the second. A binary
+    /// there is in the second filesystem, and that one's other mounts are
+    /// where else it can be reached. Needs root and CAP_SYS_ADMIN to mount.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn check_outside_write_paths_is_not_misled_by_a_hidden_mount() {
+        struct Mounted(Vec<std::path::PathBuf>, std::path::PathBuf);
+        impl Drop for Mounted {
+            fn drop(&mut self) {
+                for target in self.0.iter().rev() {
+                    let _ = Command::new("umount").arg(target).status();
+                }
+                let _ = std::fs::remove_dir_all(&self.1);
+            }
+        }
+        let base = std::env::temp_dir().join(format!("ntc-hidden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        let (parent, write) = (base.join("mnt").join("a"), base.join("srv").join("w"));
+        let (under, again) = (parent.join("b"), write.join("y"));
+        std::fs::create_dir_all(&under).unwrap();
+        std::fs::create_dir_all(&again).unwrap();
+        let mut mounted = Mounted(Vec::new(), base.clone());
+        let mut mount = |args: &[&str], target: &Path| {
+            let done = Command::new("mount")
+                .args(args)
+                .arg(target)
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if done {
+                mounted.0.push(target.to_path_buf());
+            }
+            done
+        };
+        // Soon hidden; then, over its parent, the one that holds the binary.
+        if !mount(&["-t", "tmpfs", "tmpfs"], &under) || !mount(&["-t", "tmpfs", "tmpfs"], &parent) {
+            eprintln!("  hidden mount: cannot mount here; run as root with CAP_SYS_ADMIN");
+            return;
+        }
+        std::fs::create_dir(&under).unwrap();
+        let binary = under.join("host");
+        std::fs::write(&binary, b"#!/bin/sh\n").unwrap();
+        let writes = [write.to_str().unwrap().to_string()];
+        let files = [binary.clone()];
+        let got = check_outside_write_paths(&writes, &files);
+        assert!(got.is_ok(), "before the second mount: {got:?}");
+        assert!(mount(&["--bind", parent.to_str().unwrap()], &again));
+        let msg = check_outside_write_paths(&writes, &files)
+            .expect_err("a write path over another mount of the binary's filesystem")
+            .to_string();
+        assert!(
+            msg.contains(&format!(
+                "entry {} would let the worker change {}",
+                writes[0],
+                binary.display()
+            )),
+            "{msg}"
+        );
+    }
+
+    /// The binary's own directory mounted again under a write path, the
+    /// binary named by its first path. The mount table gives its other name
+    /// where it shows the binary's mount; where it does not (see the next
+    /// test), the write path is searched for the file itself.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn check_outside_write_paths_finds_the_binarys_directory_under_a_write_path() {
+        let base = std::env::temp_dir().join(format!("ntc-bound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        let (bin, write) = (base.join("volume").join("bin"), base.join("write"));
+        let below = write.join("a").join("sub");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&below).unwrap();
+        let binary = bin.join("host");
+        std::fs::write(&binary, b"#!/bin/sh\n").unwrap();
+        let writes = [write.to_str().unwrap().to_string()];
+        let files = [binary.clone()];
+        let got = check_outside_write_paths(&writes, &files);
+        assert!(got.is_ok(), "before the mount: {got:?}");
+        let bound = Command::new("mount")
+            .arg("--bind")
+            .args([&bin, &below])
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !bound {
+            eprintln!("  mounted directory: cannot mount here; run as root with CAP_SYS_ADMIN");
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        let got = check_outside_write_paths(&writes, &files);
+        let unmounted = Command::new("umount")
+            .arg(&below)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if unmounted {
+            let _ = std::fs::remove_dir_all(&base);
+        }
+        let msg = got
+            .expect_err("the binary's directory mounted under the write path")
+            .to_string();
+        let want = format!(
+            "entry {} would let the worker change {}, which runs outside the sandbox and is also mounted at {}",
+            writes[0],
+            binary.display(),
+            below.join("host").display()
+        );
+        assert!(msg.contains(&want), "{msg}");
+    }
+
+    /// Marks the tests run again inside a chroot by the test below.
+    #[cfg(target_os = "linux")]
+    const INSIDE_CHROOT_ENV: &str = "NTCONFINE_TEST_INSIDE_CHROOT";
+
+    /// A program in a chroot whose root directory is not a mount point: the
+    /// mount that holds its files is mounted above its root, and the mount
+    /// table, which shows only what is below the root, leaves it out. The
+    /// checks must give the same answers there. This runs every test of
+    /// them again inside such a chroot, the ones that mount included. Needs
+    /// root and CAP_SYS_ADMIN.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn write_path_checks_hold_where_the_mount_table_lacks_the_mount() {
+        if std::env::var_os(INSIDE_CHROOT_ENV).is_some() {
+            return;
+        }
+        // The system directories are mounted in the chroot read-only, and
+        // the chroot is removed only once every one of them is unmounted:
+        // removing it otherwise would remove what is mounted there.
+        struct Chroot(std::path::PathBuf, Vec<std::path::PathBuf>);
+        impl Drop for Chroot {
+            fn drop(&mut self) {
+                let mut clear = true;
+                for target in self.1.iter().rev() {
+                    clear &= Command::new("umount")
+                        .arg(target)
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                }
+                if clear {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+        }
+        let root = std::env::temp_dir().join(format!("ntc-chroot-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut chroot = Chroot(std::fs::canonicalize(&root).unwrap(), Vec::new());
+        let root = chroot.0.clone();
+        let mut mount = |args: &[&str], target: &Path| {
+            let done = Command::new("mount")
+                .args(args)
+                .arg(target)
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if done {
+                chroot.1.push(target.to_path_buf());
+            }
+            done
+        };
+        for d in ["bin", "proc", "tmp"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        if !mount(&["-t", "proc", "proc"], &root.join("proc")) {
+            eprintln!("  chroot: cannot mount here; run as root with CAP_SYS_ADMIN");
+            return;
+        }
+        // The tests inside send what mount(8) prints to /dev/null.
+        std::fs::create_dir_all(root.join("dev")).unwrap();
+        std::fs::write(root.join("dev").join("null"), b"").unwrap();
+        assert!(mount(
+            &["--bind", "/dev/null"],
+            &root.join("dev").join("null")
+        ));
+        // What this program and mount(8) are linked with.
+        for dir in ["usr", "lib", "lib64"] {
+            let (system, inside) = (Path::new("/").join(dir), root.join(dir));
+            match std::fs::symlink_metadata(&system) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    std::os::unix::fs::symlink(std::fs::read_link(&system).unwrap(), &inside)
+                        .unwrap();
+                }
+                Ok(_) => {
+                    std::fs::create_dir_all(&inside).unwrap();
+                    assert!(mount(&["-o", "bind,ro", system.to_str().unwrap()], &inside));
+                }
+                Err(_) => {}
+            }
+        }
+        std::fs::copy(
+            std::env::current_exe().unwrap(),
+            root.join("bin").join("tests"),
+        )
+        .unwrap();
+        let out = Command::new("chroot")
+            .arg(&root)
+            .args(["/bin/tests", "--test-threads=1", "--nocapture"])
+            .args(["check_outside_write_paths", "inside_the_chroot"])
+            .env_clear()
+            .env(INSIDE_CHROOT_ENV, "1")
+            .env("TMPDIR", "/tmp")
+            .env("PATH", "/usr/sbin:/usr/bin")
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(
+            out.status.success(),
+            "the checks inside a chroot:\n{stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains("test result: ok. 5 passed") && !stderr.contains("cannot mount here"),
+            "not every check ran inside the chroot:\n{stdout}\n{stderr}"
+        );
+    }
+
+    /// Inside the chroot of the test above, the mount table must not show
+    /// the mount that holds this program: otherwise that test tests nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inside_the_chroot_the_mount_table_lacks_the_mount() {
+        if std::env::var_os(INSIDE_CHROOT_ENV).is_none() {
+            return;
+        }
+        use std::os::unix::ffi::OsStrExt;
+        let exe = std::env::current_exe().unwrap();
+        let meta = std::fs::metadata(&exe).unwrap();
+        let id = mount_id_of(&exe, meta.dev(), meta.ino()).unwrap();
+        let names = other_names(&mount_table().unwrap(), id, exe.as_os_str().as_bytes());
+        assert!(
+            names.is_none(),
+            "the mount table shows mount {id}, which holds {}",
+            exe.display()
+        );
     }
 
     #[test]
