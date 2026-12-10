@@ -24,6 +24,26 @@ The versions here are those of the root module. `pkg/confine` is tagged separate
 (`pkg/confine/vX.Y.Z`), and the Rust crate `ntconfine-client` follows the same major and
 minor version.
 
+## Unreleased
+
+### Added
+
+- **`Helper.Wait(ctx)` reports how the worker ended.** It blocks until the worker has
+  exited or `ctx` is done and returns the `*os.ProcessState`, with an `*exec.ExitError`
+  for a non-zero exit, as `exec.Cmd.Wait` does. A host no longer has to infer the outcome
+  from the connection closing. When `ctx` is done first the worker is left running;
+  `Close` stops it. It may be called repeatedly, before or after `Close`.
+
+### Changed
+
+- **Once `Wait` or `Close` is called, a worker's process group is killed as soon as the
+  worker exits, before it is reaped.** Processes the worker started used to be killed
+  only by `Close`. The reaper shared by `Wait` and `Close` now kills the group while the
+  exited worker still holds its PID, and neither `Wait` nor `Close` signals that PID or
+  process group once the worker has been reaped (provided the host does not ignore
+  `SIGCHLD` or reap children elsewhere). Do not signal `Helper.PID()` directly after
+  calling `Wait` or `Close`.
+
 ## v0.3.0 (2026-12-01)
 
 ### Security

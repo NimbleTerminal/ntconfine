@@ -144,6 +144,12 @@ func main() {
 }
 ```
 
+To learn how the worker ended, call `helper.Wait(ctx)`. It returns the worker's
+`*os.ProcessState`, and an `*exec.ExitError` for a non-zero exit (nil for exit status 0),
+once the worker has exited; if `ctx` is done first it returns `ctx.Err()` and leaves the
+worker running for `helper.Close()` to stop. Do not signal `helper.PID()` directly once
+`Wait` or `Close` has been called, since the worker is reaped as soon as it exits.
+
 > **When to ship the standalone `ntconfine-stage` binary:** If your Go host links
 > CGO or `goffi` (or spawns background threads during `init`), build
 > `./cmd/ntconfine-stage` with `CGO_ENABLED=0` and place it beside your host
@@ -339,8 +345,10 @@ Things to know before relying on them:
   `AllowMetadata` is set**, by any route: `chmod`, `touch`, `cp -p`, `install`, and so
   `git init` and a compiler's linker. With it set, the stage is two processes, not one:
   the one the host started stays outside a mount namespace and waits for the worker. It
-  passes on the signals it is sent and ends as the worker ended, so signal it and wait for
-  it as you would the worker. `SIGSTOP` stops it and not the worker, and a signal sent to
+  passes on the signals it is sent and ends as the worker ended, so `Helper.Close` and
+  `Helper.Wait` work as usual (if you signal `Helper.PID()` yourself, do so only while
+  neither `Wait` nor `Close` has been called, since the process is reaped as soon as it
+  exits). `SIGSTOP` stops it and not the worker, and a signal sent to
   the whole process group can reach the worker twice.
 - **With `AllowMetadata`, give the worker paths, not descriptors, for files and
   directories.** A file or directory the host opened is on the host's mount, where nothing

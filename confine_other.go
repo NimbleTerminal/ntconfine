@@ -45,6 +45,10 @@ func KillHelper(int) {}
 
 func killHelperProcess(*os.Process) {}
 
+func sweepHelperGroup(int) {}
+
+func waitForExitWithoutReap(int) bool { return false }
+
 // MetadataAvailable is not available on this platform.
 func MetadataAvailable(HelperConfig) error { return ErrUnavailable }
 

@@ -784,3 +784,34 @@ func runStagePolicy(pol Policy, workerPath string, workerArgs []string, inNamesp
 	}
 	return nil
 }
+
+// openExitWatch needs no descriptor on Linux, where waitid(WNOWAIT) is a direct syscall.
+func openExitWatch(pid int) (func() bool, error) {
+	return func() bool { return waitForExitWithoutReap(pid) }, nil
+}
+
+// waitForExitWithoutReap blocks until child process pid has exited, leaving it
+// as an unreaped zombie (WNOWAIT) so its PID and process group remain pinned
+// while remaining group members are killed.
+func waitForExitWithoutReap(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	const pPID = 1
+	var info [16]uint64 // 128-byte siginfo_t, 8-byte aligned
+	for {
+		_, _, errno := syscall.Syscall6(
+			syscall.SYS_WAITID,
+			pPID,
+			uintptr(pid),
+			uintptr(unsafe.Pointer(&info[0])),
+			uintptr(syscall.WEXITED|syscall.WNOWAIT),
+			0,
+			0,
+		)
+		if errno == syscall.EINTR {
+			continue
+		}
+		return errno == 0
+	}
+}

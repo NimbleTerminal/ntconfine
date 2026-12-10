@@ -666,3 +666,84 @@ func RunStagePolicy(pol Policy, workerPath string, workerArgs []string) error {
 	argv = append(argv, workerArgs...)
 	return syscall.Exec(sandboxExec, argv, []string{})
 }
+
+// openExitWatch attaches a kqueue EVFILT_PROC NOTE_EXIT watcher to pid at
+// launch time so reaping never depends on a free descriptor being available
+// later. Unlike Darwin's waitid(2), which can return when a child is stopped
+// even with WEXITED, EVFILT_PROC with NOTE_EXIT wakes only on termination (or
+// reports ESRCH if pid is already an unreaped zombie).
+func openExitWatch(pid int) (func() bool, error) {
+	if pid <= 0 {
+		return nil, nil
+	}
+	syscall.ForkLock.RLock()
+	kq, err := syscall.Kqueue()
+	if err == nil {
+		syscall.CloseOnExec(kq)
+	}
+	syscall.ForkLock.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+
+	ev := syscall.Kevent_t{
+		Ident:  uint64(pid),
+		Filter: syscall.EVFILT_PROC,
+		Flags:  syscall.EV_ADD | syscall.EV_ONESHOT,
+		Fflags: syscall.NOTE_EXIT,
+	}
+	var out [1]syscall.Kevent_t
+	var zero syscall.Timespec
+	n, err := syscall.Kevent(kq, []syscall.Kevent_t{ev}, out[:], &zero)
+	if err != nil {
+		_ = syscall.Close(kq)
+		if errors.Is(err, syscall.ESRCH) {
+			return func() bool { return true }, nil
+		}
+		return nil, err
+	}
+	if n > 0 {
+		_ = syscall.Close(kq)
+		if out[0].Flags&syscall.EV_ERROR != 0 {
+			if syscall.Errno(out[0].Data) == syscall.ESRCH {
+				return func() bool { return true }, nil
+			}
+			return nil, syscall.Errno(out[0].Data)
+		}
+		return func() bool { return true }, nil
+	}
+
+	var once sync.Once
+	var ok bool
+	return func() bool {
+		once.Do(func() {
+			defer func() { _ = syscall.Close(kq) }()
+			var events [1]syscall.Kevent_t
+			for {
+				m, kerr := syscall.Kevent(kq, nil, events[:], nil)
+				if errors.Is(kerr, syscall.EINTR) {
+					continue
+				}
+				if kerr != nil {
+					ok = false
+					return
+				}
+				if m > 0 {
+					ok = events[0].Flags&syscall.EV_ERROR == 0 || syscall.Errno(events[0].Data) == syscall.ESRCH
+					return
+				}
+			}
+		})
+		return ok
+	}, nil
+}
+
+// waitForExitWithoutReap blocks until child process pid has exited without
+// reaping it, used when a Helper was constructed without openExitWatch.
+func waitForExitWithoutReap(pid int) bool {
+	wait, err := openExitWatch(pid)
+	if err != nil || wait == nil {
+		return false
+	}
+	return wait()
+}

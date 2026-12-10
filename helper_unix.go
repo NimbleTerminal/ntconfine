@@ -16,12 +16,9 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
 	"nimbleterminal.dev/ntconfine/pkg/confine"
 )
-
-const helperWaitDelay = 2 * time.Second
 
 // specDescriptor returns N for the stage argument "fd:N". The spec pipe is
 // the last descriptor of the launch contract, so anything above it is
@@ -226,6 +223,16 @@ func StartHelper(cfg HelperConfig) (*Helper, error) {
 		}
 		return nil, err
 	}
+	waitExit, err := openExitWatch(cmd.Process.Pid)
+	if err != nil {
+		killHelperProcess(cmd.Process)
+		_ = cmd.Wait()
+		_ = ours.Close()
+		if cleanup != nil {
+			cleanup()
+		}
+		return nil, err
+	}
 	return &Helper{
 		Conn:     ours,
 		cmd:      cmd,
@@ -233,6 +240,7 @@ func StartHelper(cfg HelperConfig) (*Helper, error) {
 		cleanup:  cleanup,
 		enforced: enforced,
 		support:  sup,
+		waitExit: waitExit,
 	}, nil
 }
 
@@ -251,19 +259,38 @@ func (h *Helper) InheritableFD() (int, error) {
 	return syscall.Dup(int(f.Fd()))
 }
 
+// onSignalHelperGroup, when set in tests, observes each process-group kill
+// before SIGKILL is sent.
+var onSignalHelperGroup func(pid int)
+
 func killHelperProcess(p *os.Process) {
 	if p == nil || p.Pid <= 0 {
 		return
 	}
 	// Setsid makes the helper process the leader of its own process group
 	// (pgid == pid), so signaling -pid terminates any forked grandchildren too.
+	if hook := onSignalHelperGroup; hook != nil {
+		hook(p.Pid)
+	}
 	_ = syscall.Kill(-p.Pid, syscall.SIGKILL)
 	_ = p.Kill()
 }
 
+// sweepHelperGroup kills whatever is left of the process group the worker
+// led. It runs once the worker has exited and before cmd.Wait reaps its zombie.
+func sweepHelperGroup(pid int) {
+	if pid > 0 {
+		if hook := onSignalHelperGroup; hook != nil {
+			hook(pid)
+		}
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+	}
+}
+
 // KillHelper terminates a worker process (and its process group) by PID.
-// Call it only while the worker has not been reaped: once it has, the PID
-// and the group may belong to an unrelated process. Prefer Helper.Close.
+// Call it only while neither Helper.Wait nor Helper.Close has been called and
+// the worker has not been reaped: once it has, the PID and the group may belong
+// to an unrelated process. Prefer Helper.Close.
 func KillHelper(pid int) {
 	if pid > 0 {
 		_ = syscall.Kill(-pid, syscall.SIGKILL)

@@ -11,12 +11,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"time"
 
 	"nimbleterminal.dev/ntconfine/pkg/confine"
 )
-
-const helperWaitDelay = 2 * time.Second
 
 // Available reports whether OS sandbox enforcement is available on Windows.
 func Available() bool { return false }
@@ -143,6 +140,11 @@ func killHelperProcess(p *os.Process) {
 		_ = p.Kill()
 	}
 }
+
+// sweepHelperGroup does nothing on Windows, where the worker leads no process group.
+func sweepHelperGroup(int) {}
+
+func waitForExitWithoutReap(int) bool { return false }
 
 // KillHelper terminates a worker process by PID.
 func KillHelper(pid int) {

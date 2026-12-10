@@ -8,6 +8,7 @@
 package ntconfine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -18,9 +19,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"nimbleterminal.dev/ntconfine/pkg/confine"
 )
+
+var helperWaitDelay = 2 * time.Second
 
 const (
 	// StageArg is the CLI flag passed to ntconfine-stage before the spec token or "fd:<N>".
@@ -125,6 +129,13 @@ type Helper struct {
 	closeErr  error
 	enforced  bool
 	support   Support
+
+	waitMu   sync.Mutex
+	waitDone chan struct{} // closed once the worker has been reaped
+	waitOnce sync.Once
+	waitErr  error       // what cmd.Wait returned; read only after waitDone is closed
+	waitExit func() bool // blocks until the worker has exited without reaping it; nil when unavailable
+	zombie   bool        // guarded by waitMu: true once exit was observed or cmd.Wait returned
 }
 
 // PID returns the ID of the process the host started for the worker. That is
@@ -133,6 +144,10 @@ type Helper struct {
 // it is passed on to the worker, and it ends as the worker ended, so it can
 // be signalled and waited for as the worker. SIGSTOP alone stops it and not
 // the worker.
+//
+// Do not signal this PID after Wait or Close has been called: the worker is
+// reaped as soon as it exits, after which the ID and its process group may
+// belong to an unrelated process. Use Helper.Close to stop a worker.
 func (h *Helper) PID() int {
 	if h == nil || h.cmd == nil || h.cmd.Process == nil {
 		return 0
@@ -165,6 +180,94 @@ func (h *Helper) Stderr() string {
 	return h.stderr.String()
 }
 
+// exited returns the channel that is closed once the worker has been reaped.
+func (h *Helper) exited() chan struct{} {
+	h.waitMu.Lock()
+	defer h.waitMu.Unlock()
+	if h.waitDone == nil {
+		h.waitDone = make(chan struct{})
+	}
+	return h.waitDone
+}
+
+// reap starts, once, the goroutine that waits for the worker process, and
+// returns the channel closed when it has been reaped. The caller has checked
+// that h.cmd.Process is set.
+func (h *Helper) reap() <-chan struct{} {
+	done := h.exited()
+	h.waitOnce.Do(func() {
+		pid := h.cmd.Process.Pid
+		go func() {
+			defer close(done)
+			// Observe exit before reaping (waitid WNOWAIT on Linux, kqueue
+			// EVFILT_PROC on macOS). While the worker remains an unreaped
+			// zombie its PID cannot be assigned to another process, so
+			// sweeping its process group here cannot hit an unrelated process
+			// and also stops in-group children holding stderr open before
+			// cmd.Wait drains I/O.
+			observed := false
+			if h.waitExit != nil {
+				observed = h.waitExit()
+			} else {
+				observed = waitForExitWithoutReap(pid)
+			}
+			if observed {
+				h.waitMu.Lock()
+				h.zombie = true
+				sweepHelperGroup(pid)
+				h.waitMu.Unlock()
+			}
+			err := h.cmd.Wait()
+			h.waitMu.Lock()
+			h.zombie = true
+			h.waitMu.Unlock()
+			// An escaped out-of-group descendant that kept stderr open past
+			// WaitDelay causes cmd.Wait to return exec.ErrWaitDelay even
+			// after exit status 0. Wait reports how the worker itself ended.
+			if errors.Is(err, exec.ErrWaitDelay) && h.cmd.ProcessState != nil && h.cmd.ProcessState.Success() {
+				err = nil
+			}
+			h.waitErr = err
+		}()
+	})
+	return done
+}
+
+// Wait blocks until the worker process has exited and been reaped, or until
+// ctx is done. It reports how the worker ended as exec.Cmd.Wait does: a nil
+// error for exit status 0, an *exec.ExitError otherwise, with the state
+// returned in both cases. When ctx is done first, Wait returns ctx.Err() and
+// leaves the worker running; call Close to stop it.
+//
+// Once Wait or Close has been called, any process left in the worker's process
+// group is killed as soon as the worker exits, before the worker is reaped. If
+// a process outside that group keeps standard error open after the worker
+// exits, Wait waits up to two seconds for standard error before returning.
+//
+// Like os/exec.Cmd, Helper owns waiting on the process it started (the host
+// must not ignore SIGCHLD or reap children elsewhere with a blanket wait), and
+// because Wait starts reaping in the background even when ctx ends first, do
+// not signal Helper.PID directly after calling Wait; use Close. Wait may be
+// called more than once and from several goroutines, before or after Close;
+// every call reports the same result.
+func (h *Helper) Wait(ctx context.Context) (*os.ProcessState, error) {
+	if h == nil || h.cmd == nil || h.cmd.Process == nil {
+		return nil, ErrUnavailable
+	}
+	done := h.reap()
+	select {
+	case <-done:
+		return h.cmd.ProcessState, h.waitErr
+	default:
+	}
+	select {
+	case <-done:
+		return h.cmd.ProcessState, h.waitErr
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // Close closes the worker connection and terminates and reaps the worker process.
 func (h *Helper) Close() error {
 	if h == nil {
@@ -175,8 +278,15 @@ func (h *Helper) Close() error {
 			h.closeErr = h.Conn.Close()
 		}
 		if h.cmd != nil && h.cmd.Process != nil {
-			killHelperProcess(h.cmd.Process)
-			_ = h.cmd.Wait()
+			// Signal only while the worker has not yet exited and been swept.
+			// When exit observation is active, holding waitMu ensures cmd.Wait
+			// cannot begin reaping the zombie until killHelperProcess returns.
+			h.waitMu.Lock()
+			if !h.zombie {
+				killHelperProcess(h.cmd.Process)
+			}
+			h.waitMu.Unlock()
+			<-h.reap()
 		}
 		if h.cleanup != nil {
 			h.cleanup()

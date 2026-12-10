@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -20,10 +21,13 @@ import (
 )
 
 const (
-	probeMarker   = "nt-helper-probe"
-	stderrMarker  = "nt-helper-stderr"
-	sleepMarker   = "nt-helper-sleep"
-	extraFDMarker = "nt-helper-extrafd"
+	probeMarker     = "nt-helper-probe"
+	stderrMarker    = "nt-helper-stderr"
+	sleepMarker     = "nt-helper-sleep"
+	extraFDMarker   = "nt-helper-extrafd"
+	exitMarker      = "nt-helper-exit"
+	waitEchoMarker  = "nt-helper-wait-echo"
+	waitChildMarker = "nt-helper-wait-child"
 )
 
 func TestMain(m *testing.M) {
@@ -37,6 +41,22 @@ func TestMain(m *testing.M) {
 		_, _ = conn.Write([]byte("ready\n"))
 		time.Sleep(10 * time.Second)
 		os.Exit(0)
+	}
+	if len(os.Args) >= 3 && os.Args[1] == exitMarker {
+		code, _ := strconv.Atoi(os.Args[2])
+		os.Exit(code)
+	}
+	if len(os.Args) >= 2 && os.Args[1] == waitEchoMarker {
+		conn := WorkerConn()
+		var buf [1]byte
+		if _, err := io.ReadFull(conn, buf[:]); err == nil {
+			_, _ = conn.Write([]byte("alive\n"))
+		}
+		time.Sleep(10 * time.Second)
+		os.Exit(0)
+	}
+	if len(os.Args) >= 3 && os.Args[1] == waitChildMarker {
+		runWaitChildWorker(os.Args[2])
 	}
 	if len(os.Args) >= 2 && os.Args[1] == sleepMarker {
 		_ = WorkerConn()
