@@ -1,7 +1,7 @@
 # Confinement profile workbench
 
 Build on Linux or macOS with `CGO_ENABLED=0 go -C profile build ./cmd/ntconfine-profile`.
-The MIT workbench depends on the MIT client at v0.3.0. Supply the corresponding
+The MIT workbench depends on the MIT client at v0.4.0. Supply the corresponding
 external stage. The workbench adds no runtime model, network client or new
 enforcement settings. Run experiments in a disposable guest with synthetic
 fixtures, no host home, credentials, network, or container socket.
