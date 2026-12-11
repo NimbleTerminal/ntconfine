@@ -53,6 +53,7 @@ tasks:
     cmds:
       - go build -mod=readonly ./...
       - go -C pkg/confine build -mod=readonly ./...
+      - go -C profile build -mod=readonly ./... ./testdata/profilebench
       - go build -mod=readonly -o bin/ntconfine-stage{{.EXE}} ./cmd/ntconfine-stage
 
   test:
@@ -60,6 +61,7 @@ tasks:
     cmds:
       - go test {{.RACE}} -count=1 ./...
       - go -C pkg/confine test {{.RACE}} -count=1 ./...
+      - go -C profile test {{.RACE}} -count=1 ./...
       - task: test-rust
 
   test-rust:
@@ -82,6 +84,7 @@ tasks:
     cmds:
       - go vet ./...
       - go -C pkg/confine vet ./...
+      - go -C profile vet ./... ./testdata/profilebench
 
   wasm:
     desc: Compile the package for js/wasm
@@ -131,12 +134,14 @@ tasks:
       - go test -count=1 -run '^TestSecurityDocInSync$' .
 
   lint:
-    desc: Run golangci-lint across root and pkg/confine
+    desc: Run golangci-lint across root, pkg/confine, and profile
     cmds:
       - golangci-lint run ./...
       - GOOS=linux golangci-lint run ./...
       - GOOS=windows golangci-lint run ./...
       - cd pkg/confine && golangci-lint run ./...
+      - cd profile && golangci-lint run ./... ./testdata/profilebench
+      - cd profile && GOOS=linux golangci-lint run ./... ./testdata/profilebench
 
   fuzz:
     desc: Run fuzz targets briefly across root and pkg/confine
@@ -145,6 +150,23 @@ tasks:
       - go test -run=^$ -fuzz=FuzzPolicyValidate -fuzztime={{.FUZZTIME}} .
       - go -C pkg/confine test -run=^$ -fuzz=FuzzDecodeStageSpec -fuzztime={{.FUZZTIME}} .
       - go -C pkg/confine test -run=^$ -fuzz=FuzzSanitizeTerminalText -fuzztime={{.FUZZTIME}} .
+
+      - go -C profile test -run=^$ -fuzz=FuzzObservations -fuzztime={{.FUZZTIME}} .
+
+  profilebench:
+    desc: Build the offline fixture and verify the two deterministic profilebench baselines
+    cmds:
+      - docker build --network=none -f profile/testdata/profilebench/Dockerfile -t ntconfine-profilebench:local .
+      - docker run --rm --network=none --security-opt seccomp=unconfined ntconfine-profilebench:local baseline palette
+      - docker run --rm --network=none --security-opt seccomp=unconfined ntconfine-profilebench:local baseline legend
+      - docker run --rm --network=none --security-opt seccomp=unconfined ntconfine-profilebench:local controls palette
+      - docker run --rm --network=none --security-opt seccomp=unconfined ntconfine-profilebench:local controls legend
+
+  test-profile-linux:
+    desc: Exercise approval, minimization and case isolation in a disposable Linux guest
+    cmds:
+      - docker build --network=none -f profile/testdata/smoke/Dockerfile -t ntconfine-profile-smoke:local .
+      - docker run --rm --init --network=none --security-opt seccomp=unconfined ntconfine-profile-smoke:local
 
   test-sandbox-linux:
     desc: Run the sandbox tests on a Linux kernel in Docker

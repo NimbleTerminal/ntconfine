@@ -25,14 +25,18 @@ jobs:
         run: |
           go vet ./...
           go -C pkg/confine vet ./...
+          go -C profile vet ./... ./testdata/profilebench
+          go -C profile build ./... ./testdata/profilebench
       - name: Test (root and pkg/confine, sandbox required)
         run: |
           if [ "$RUNNER_OS" = "macOS" ]; then
             go test -race -count=1 ./...
             go -C pkg/confine test -race -count=1 ./...
+            go -C profile test -race -count=1 ./...
           else
             go test -count=1 ./...
             go -C pkg/confine test -count=1 ./...
+            go -C profile test -count=1 ./...
           fi
       - name: Build stage and run Rust client integration test
         run: |
@@ -57,3 +61,24 @@ jobs:
           go test -run=^$ -fuzz=FuzzPolicyValidate -fuzztime=1000x .
           go -C pkg/confine test -run=^$ -fuzz=FuzzDecodeStageSpec -fuzztime=1000x .
           go -C pkg/confine test -run=^$ -fuzz=FuzzSanitizeTerminalText -fuzztime=1000x .
+          go -C profile test -run=^$ -fuzz=FuzzObservations -fuzztime=1000x .
+      - name: Lint profile and profilebench
+        working-directory: profile
+        run: go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run ./... ./testdata/profilebench
+      - name: Pull Linux Go fixture base image
+        if: runner.os == 'Linux'
+        run: docker pull golang:1.26
+      - name: Test trusted profile session
+        if: runner.os == 'Linux'
+        run: |
+          docker build --network=none -f profile/testdata/smoke/Dockerfile -t ntconfine-profile-smoke:local .
+          docker run --rm --init --network=none --security-opt seccomp=unconfined ntconfine-profile-smoke:local
+      - name: Verify offline profilebench baselines and grading controls
+        if: runner.os == 'Linux'
+        run: |
+          docker build --network=none -f profile/testdata/profilebench/Dockerfile -t ntconfine-profilebench:local .
+          for worker in palette legend; do
+            for mode in baseline controls; do
+              docker run --rm --network=none --security-opt seccomp=unconfined ntconfine-profilebench:local "$mode" "$worker"
+            done
+          done

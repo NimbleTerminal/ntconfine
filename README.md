@@ -34,11 +34,14 @@ target binary with its IPC socket on `fd 3`.
 | --- | --- | --- | --- |
 | [`nimbleterminal.dev/ntconfine`](.) & [`cmd/ntconfine-stage`](./cmd/ntconfine-stage) | Go (`CGO_ENABLED=0`) | Dual (`AGPL-3.0-only` w/ Linking Exception or Commercial) | Full sandbox enforcement engine (`StartHelper`, `Command`, `RunStage`, `Probe`) and the standalone `ntconfine-stage` binary |
 | [`nimbleterminal.dev/ntconfine/pkg/confine`](./pkg/confine) | Go (`CGO_ENABLED=0`) | [MIT](./pkg/confine/LICENSE) | Standalone Go client (`StartStage`, `Policy`, `StageSpec`) that drives an external `ntconfine-stage` binary without linking AGPL code |
+| [`nimbleterminal.dev/ntconfine/profile`](./profile) & [`cmd/ntconfine-profile`](./profile/cmd/ntconfine-profile) | Go (`CGO_ENABLED=0`) | [MIT](./profile/LICENSE) | Confinement profile workbench (`request`, `compare`, `run`, `probe`, `minimize`, `check`) for reviewing and minimizing policies against trusted output checks |
 | [`rust/ntconfine-client`](./rust/ntconfine-client) | Rust | [MIT](./rust/ntconfine-client/LICENSE) | Rust client crate (`Process::start`, `Policy`, `StageSpec`) that drives the same `ntconfine-stage` binary |
 
 - **[Usage & Multi-Language Integration Guide (`USAGE.md`)](./USAGE.md):** Complete integration examples for **Go**, **Rust**, **C++**, and **Python** hosts and workers, plus the `--stage fd:<N>` launch contract.
 - **[Security Policy & Perimeter (`SECURITY.md`)](./SECURITY.md):** Detailed breakdown of the Linux (`landlock+seccomp`) and macOS (`sandbox-exec`) perimeters, threat model, and review checklist for humans and coding agents.
 - **[Changelog (`CHANGELOG.md`)](./CHANGELOG.md):** What each release closes, breaks, adds, and leaves open.
+
+The separate [MIT profile workbench](profile/README.md) reviews per-platform policies and runs consumer-supplied output checks against an external stage. Follow the [profiling playbook](PROFILING.md) to prepare cases, review grants and record the evidence.
 
 ## Install
 
@@ -175,7 +178,7 @@ described in [SECURITY.md](./SECURITY.md).
 
 Copyright (c) 2026 [Neomantra Corp](https://www.neomantra.com). All rights reserved.
 
-`ntconfine` is dual-licensed (`AGPL-3.0-only WITH LicenseRef-NimbleTerminal-Linking-Exception OR LicenseRef-Neomantra-Commercial`), with the launch contract and external stage clients in [`pkg/confine`](./pkg/confine) and [`rust/ntconfine-client`](./rust/ntconfine-client) available under the [MIT License](./pkg/confine/LICENSE):
+`ntconfine` is dual-licensed (`AGPL-3.0-only WITH LicenseRef-NimbleTerminal-Linking-Exception OR LicenseRef-Neomantra-Commercial`), with the launch contract, external stage clients, and profiling workbench in [`pkg/confine`](./pkg/confine), [`profile`](./profile), and [`rust/ntconfine-client`](./rust/ntconfine-client) available under the [MIT License](./pkg/confine/LICENSE):
 
 1. **Open-Source & Local CLI/Desktop Use:** Licensed under the **GNU Affero General Public License v3.0 only (`AGPL-3.0-only`)** with the **NimbleTerminal Open-Source Linking Exception (AGPLv3 Section 7)** in [`LICENSE`](./LICENSE), allowing open-source modules from the `NimbleTerminal`, `NimbleMarkets`, and `wethinkt` organizations (including `ntmediabox`, `ntbrowser`, `ntvideo`, `ntpicture`, `ntpdf`, `ntsvg`, `nttypeset`, `gloss`, and `go-thinkt`) to import and link `ntconfine` directly for local CLI and desktop execution under their respective licenses.
 2. **Cloud, Hosted Sandbox & Closed-Source OEM Use:** Deploying, hosting, streaming, or executing modified versions of `ntconfine` (or covered works linking it) inside a commercial hosted service, remote terminal/multiplexer service, cloud AI agent sandbox, multi-tenant server, or closed-source commercial product requires either full **AGPLv3 Section 13** Corresponding Source disclosure of the covered work or a **Commercial OEM & Enterprise License from Neomantra Corp.** (see [`LICENSE-COMMERCIAL.md`](./LICENSE-COMMERCIAL.md) or contact `licensing@nimbleterminal.com`).

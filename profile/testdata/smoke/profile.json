@@ -1,0 +1,9 @@
+{
+ "version":1,"worker":"fixture","platform":"linux","purpose":"Read one synthetic input","vars":["WORKER"],
+ "grants":[
+  {"id":"launch","field":"ExecPaths","value":"${WORKER}","why":"Start worker","needed_by":["read"],"exposes":"worker executable","proposed_by":"fixture"},
+  {"id":"child","field":"ExecPaths","value":"/opt/fixture/child","why":"Complete startup before readiness","needed_by":["read"],"exposes":"child executable","proposed_by":"fixture"},
+  {"id":"input","field":"ReadPaths","value":"/opt/fixture/data","why":"Return the fixture","needed_by":["read"],"exposes":"input directory","proposed_by":"fixture"},
+  {"id":"unused","field":"ReadPaths","value":"/opt/fixture/extra","why":"Test an unnecessary grant","needed_by":["read"],"exposes":"unused file","proposed_by":"fixture"}
+ ],"forbidden":["Camera","ProxySocket"]
+}

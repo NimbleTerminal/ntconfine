@@ -1,0 +1,10 @@
+{
+ "name":"fixture","stage":"/opt/fixture/stage","worker":"/opt/fixture/worker","vars":{"WORKER":"/opt/fixture/worker"},
+ "repeat":2,"timeout_seconds":4,"inputs":["/opt/fixture/child","/opt/fixture/data/input","/opt/fixture/private/canary"],
+ "forbidden_paths":["/opt/fixture/closed/canary","/opt/fixture/private"],"narrow":{"input":["/opt/fixture/extra","/opt/fixture/data/input"]},
+ "cases":[
+  {"id":"read","kind":"required","oracle":"/opt/fixture/oracle","args":["oracle","read"],"worker_args":["worker","read"]},
+  {"id":"hold","kind":"heldout","oracle":"/opt/fixture/oracle","args":["oracle","hold"],"worker_args":["worker","hold"]},
+  {"id":"deny","kind":"probe","oracle":"/opt/fixture/oracle","args":["oracle","deny"],"worker_args":["worker","deny"]}
+ ]
+}

@@ -4,6 +4,7 @@
 package ntconfine
 
 import (
+	"errors"
 	"os"
 	"regexp"
 	"slices"
@@ -43,13 +44,16 @@ func archiveFiles(t *testing.T) []string {
 // they are told to install from packaging/. The Linux archive once told
 // Ubuntu users to install an AppArmor profile it did not hold.
 func TestReleaseArchiveHoldsWhatItsDocumentsSendTheReaderTo(t *testing.T) {
+	if _, err := os.Stat("pkg/confine"); errors.Is(err, os.ErrNotExist) {
+		t.Skip("runs in a repository checkout holding all workspace modules")
+	}
 	files := archiveFiles(t)
 	for _, f := range files {
 		if _, err := os.Stat(f); err != nil {
 			t.Errorf("the archive lists %s: %v", f, err)
 		}
 	}
-	for _, doc := range []string{"SECURITY.md", "CHANGELOG.md"} {
+	for _, doc := range []string{"SECURITY.md", "CHANGELOG.md", "PROFILING.md", "profile/README.md"} {
 		if !slices.Contains(files, doc) {
 			t.Errorf("the archive does not hold %s, which its other documents link to", doc)
 		}

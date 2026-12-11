@@ -28,21 +28,24 @@ archives:
   - ids: [ntconfine-stage]
     formats: [tar.gz]
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
-    # Everything the bundled documents send a reader to: they link to the
-    # security document and the changelog, and USAGE.md tells Ubuntu users to
-    # install the AppArmor profile. TestReleaseArchiveHoldsWhatItsDocumentsSendTheReaderTo
-    # checks this list.
+    # Top-level guides linked from README.md, workspace module licenses, and
+    # the Ubuntu AppArmor profile USAGE.md tells users to install.
+    # TestReleaseArchiveHoldsWhatItsDocumentsSendTheReaderTo checks this list.
     files:
       - README.md
       - USAGE.md
       - SECURITY.md
       - CHANGELOG.md
+      - PROFILING.md
+      - profile/README.md
       - packaging/apparmor/ntconfine-stage
       - LICENSE
       - LICENSE-COMMERCIAL.md
       - THIRD_PARTY_NOTICES.md
       - src: pkg/confine/LICENSE
         dst: licenses/confine-LICENSE
+      - src: profile/LICENSE
+        dst: licenses/profile-LICENSE
 
 checksum:
   name_template: checksums.txt

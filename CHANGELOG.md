@@ -20,9 +20,9 @@ A problem found and fixed in an option before that option was ever released is f
 the option's own entry. The reasoning and the evidence for each change are in its commit
 message and in [`SECURITY.md`](./SECURITY.md).
 
-The versions here are those of the root module. `pkg/confine` is tagged separately
-(`pkg/confine/vX.Y.Z`), and the Rust crate `ntconfine-client` follows the same major and
-minor version.
+The versions here are those of the root module. `pkg/confine` and `profile` are tagged
+separately (`pkg/confine/vX.Y.Z`, `profile/vX.Y.Z`), and the Rust crate
+`ntconfine-client` follows the same major and minor version.
 
 ## Unreleased
 
@@ -33,6 +33,14 @@ minor version.
   for a non-zero exit, as `exec.Cmd.Wait` does. A host no longer has to infer the outcome
   from the connection closing. When `ctx` is done first the worker is left running;
   `Close` stops it. It may be called repeatedly, before or after `Close`.
+- **`nimbleterminal.dev/ntconfine/profile` (`cmd/ntconfine-profile`)**: a separate MIT
+  workbench for reviewing, running, probing and minimizing per-platform confinement
+  policies against trusted output checks, requiring human approval of the exact final
+  digest for `check`. Approval accounts for platform-specific executable and mount
+  boundaries (including Linux anonymous namespace, pipe and socket mounts), and removal
+  trials retain dependencies needed for worker readiness. Accompanied by the model-neutral
+  profiling playbook ([`PROFILING.md`](./PROFILING.md)) and offline `profilebench`
+  fixtures comparing deterministic minimization against local model proposals.
 
 ### Changed
 
