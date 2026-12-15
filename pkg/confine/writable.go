@@ -109,7 +109,7 @@ func (p Policy) CheckOutsideWritePaths(files ...string) error {
 					return fmt.Errorf("ntconfine: examine %s: %w", dir, err)
 				}
 				for _, e := range entries {
-					if !os.SameFile(di, e.info) {
+					if !sameFile(di, e.info) {
 						continue
 					}
 					if name != resolved {
@@ -302,7 +302,7 @@ func hardLinkUnder(root string, targets []os.FileInfo) (link string, which int, 
 			return err
 		}
 		for i, target := range targets {
-			if os.SameFile(info, target) {
+			if sameFile(info, target) {
 				link, which = path, i
 				return fs.SkipAll
 			}

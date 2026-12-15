@@ -24,6 +24,14 @@ The versions here are those of the root module. `pkg/confine` and `profile` are 
 separately (`pkg/confine/vX.Y.Z`, `profile/vX.Y.Z`), and the Rust crate
 `ntconfine-client` follows the same major and minor version.
 
+## Unreleased
+
+### Fixed
+
+- **`pkg/confine` builds under TinyGo's `js/wasm` target (`-target=wasm`).** TinyGo omits
+  `os.SameFile` on `GOOS=js`, where `os.Stat` is unimplemented; `Policy.CheckOutsideWritePaths`
+  now fails closed without calling `os.SameFile` on `tinygo && js`.
+
 ## v0.4.0 (2026-12-10)
 
 ### Added

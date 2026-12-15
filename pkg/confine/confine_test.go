@@ -254,3 +254,12 @@ func TestStartStageInValidatesWorkingDirectory(t *testing.T) {
 		t.Error("StartStageIn accepted a relative working directory")
 	}
 }
+
+func TestCheckOutsideWritePathsFailsClosedOnDevNull(t *testing.T) {
+	if err := (Policy{}).CheckOutsideWritePaths("/dev/null"); err != nil {
+		t.Fatalf("empty WritePaths: %v", err)
+	}
+	if err := (Policy{WritePaths: []string{"/dev/null"}}).CheckOutsideWritePaths("/dev/null"); err == nil {
+		t.Fatal("CheckOutsideWritePaths accepted /dev/null inside WritePaths")
+	}
+}

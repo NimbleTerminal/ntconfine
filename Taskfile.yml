@@ -94,6 +94,13 @@ tasks:
     cmds:
       - go build .
       - go -C pkg/confine build ./...
+      - |
+        if command -v tinygo >/dev/null 2>&1; then
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          GOOS= GOARCH= GOTOOLCHAIN=go1.26.8 tinygo build -target=wasm -no-debug -gc=boehm -o "$tmp/ntconfine-stage.wasm" ./cmd/ntconfine-stage
+          cd pkg/confine && GOOS= GOARCH= GOTOOLCHAIN=go1.26.8 tinygo test -target=wasm -gc=boehm .
+        fi
 
   windows:
     desc: Cross-compile for windows/amd64
