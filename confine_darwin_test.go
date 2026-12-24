@@ -262,6 +262,41 @@ func TestCameraPolicy(t *testing.T) {
 	}
 }
 
+// The rules a worker needs to play sound, and nothing else: each was found by
+// removing everything else until Core Audio stopped working. In particular
+// none of them concerns a microphone, a camera or another maker's drivers.
+func TestSpeakerPolicy(t *testing.T) {
+	pol := Policy{ExecPaths: []string{"/bin/true"}}
+	base := HelperPolicy(pol)
+	pol.Speaker = true
+	if err := pol.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	profile := HelperPolicy(pol)
+	added, ok := strings.CutPrefix(profile, base)
+	if !ok {
+		t.Fatal("Speaker changes the rest of the profile")
+	}
+	want := `(allow mach-lookup (global-name "com.apple.audio.audiohald"))
+(allow mach-lookup (global-name "com.apple.audio.AudioComponentRegistrar"))
+(allow file-read* file-test-existence file-map-executable (subpath "/System/Library/Components/CoreAudio.component"))
+`
+	if added != want {
+		t.Fatalf("Speaker adds:\n%swant:\n%s", added, want)
+	}
+	if !strings.Contains(base, "(deny mach-lookup)") {
+		t.Fatal("the rules must follow (deny mach-lookup)")
+	}
+	if strings.Contains(base, "audio") {
+		t.Fatal("sound must be opt-in")
+	}
+	for _, never := range []string{"device-microphone", "device-camera", "tccd", "/Library/Audio"} {
+		if strings.Contains(profile, never) {
+			t.Fatalf("Speaker policy names %s", never)
+		}
+	}
+}
+
 // A path may hold characters Go does not count as printable: an ideographic
 // space, a no-break space, the joiner in an emoji name. The profile must
 // name such a path as it is, or the rule matches nothing and the worker is

@@ -178,6 +178,11 @@ Set `Policy.Camera` only on macOS when the confined worker needs to discover
 and open a camera through AVFoundation. The user grants camera access through
 macOS privacy controls.
 
+Set `Policy.Speaker` only on macOS when the confined worker plays sound through
+Core Audio. Such a worker needs `ExecPaths` and nothing else: no `ReadPaths`, and
+so not `DefaultPolicy`, whose system libraries it does not use. It cannot record.
+Like `Camera`, it is refused on other systems and with `AllowUnsandboxed`.
+
 ### Keeping the host's arguments private (`HideCommandLine`)
 
 On macOS, every process of a user can read the command line of every other one,

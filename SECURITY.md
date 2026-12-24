@@ -519,6 +519,14 @@ With `Policy.Camera` set, the profile adds these rules. The OS checks camera aut
 (allow mach-lookup (global-name "com.apple.cmio.registerassistantservice"))
 (allow mach-lookup (global-name "com.apple.cmio.registerassistantservice.system-extensions"))
 ```
+
+With `Policy.Speaker` set, exactly this is added after the last line. It lets the worker play sound. Recording needs a permission that none of these rules gives.
+
+```scheme
+(allow mach-lookup (global-name "com.apple.audio.audiohald"))
+(allow mach-lookup (global-name "com.apple.audio.AudioComponentRegistrar"))
+(allow file-read* file-test-existence file-map-executable (subpath "/System/Library/Components/CoreAudio.component"))
+```
 <!-- END GENERATED:macos-profile -->
 
 ---

@@ -122,7 +122,7 @@ func uniqueKeys(d *json.Decoder, depth int) error {
 
 var variable = regexp.MustCompile(`\$\{([A-Z][A-Z0-9_]*)\}`)
 var identifier = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,95}$`)
-var fields = []string{"ReadPaths", "WritePaths", "ExecPaths", "ProxySocket", "AllowUnsandboxed", "GPU", "Camera", "AllowSignals", "AllowMetadata", "AllowTruncate", "MaxProcesses", "MaxOpenFiles", "MaxAddressSpace"}
+var fields = []string{"ReadPaths", "WritePaths", "ExecPaths", "ProxySocket", "AllowUnsandboxed", "GPU", "Camera", "Speaker", "AllowSignals", "AllowMetadata", "AllowTruncate", "MaxProcesses", "MaxOpenFiles", "MaxAddressSpace"}
 
 type Environment struct {
 	Worker         string            `json:"worker"`
@@ -206,6 +206,8 @@ func applyGrant(p *confine.Policy, g Grant, e Environment, vars []string) error 
 			p.GPU = true
 		case "Camera":
 			p.Camera = true
+		case "Speaker":
+			p.Speaker = true
 		case "AllowMetadata":
 			p.AllowMetadata = true
 		case "AllowSignals":

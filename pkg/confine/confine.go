@@ -201,6 +201,12 @@ type Policy struct {
 	// system camera permission. A compromised worker may use any camera
 	// those services allow. A camera policy requires enforced confinement.
 	Camera bool `json:"camera,omitempty"`
+	// Speaker lets a macOS worker play sound through Core Audio. Recording
+	// needs a permission of its own, which this does not give. The sound
+	// system is a service outside the sandbox that a subverted worker could
+	// attack, so give this to a worker that only plays samples, not to one
+	// that parses files. A speaker policy requires enforced confinement.
+	Speaker bool `json:"speaker,omitempty"`
 }
 
 // MaxProxySocketPathBytes is the longest Policy.ProxySocket path accepted. A
@@ -235,6 +241,9 @@ func ValidateCleanAbsPath(path string) error {
 func (p Policy) Validate() error {
 	if p.Camera && (runtime.GOOS != "darwin" || p.AllowUnsandboxed) {
 		return errors.New("ntconfine: Camera requires enforced macOS confinement")
+	}
+	if p.Speaker && (runtime.GOOS != "darwin" || p.AllowUnsandboxed) {
+		return errors.New("ntconfine: Speaker requires enforced macOS confinement")
 	}
 	if len(p.ExecPaths) == 0 {
 		return errors.New("ntconfine: policy has no executable paths")

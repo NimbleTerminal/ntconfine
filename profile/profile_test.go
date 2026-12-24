@@ -207,6 +207,42 @@ func TestPathsAndRendering(t *testing.T) {
 		t.Fatal("unknown field")
 	}
 }
+
+// A manifest may grant sound, and a policy that gains it is a wider one.
+func TestSpeakerGrant(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := filepath.Join(dir, "worker")
+	if err := os.WriteFile(worker, []byte("fixture"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	e := Environment{Stage: worker, Worker: worker, Vars: map[string]string{"WORKER": worker}}
+	grant := func(field, value string) Grant {
+		return Grant{ID: field, Field: field, Value: json.RawMessage(value), Why: "test", Exposes: "test", NeededBy: []string{"smoke"}, ProposedBy: "test"}
+	}
+	f := Profile{Version: 1, Worker: "tiny", Platform: runtime.GOOS, Purpose: "test", Vars: []string{"WORKER"}, Grants: []Grant{grant("ExecPaths", `"${WORKER}"`)}}
+	silent, err := f.Render(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Grants = append(f.Grants, grant("Speaker", "true"))
+	audible, err := f.Render(e)
+	if runtime.GOOS != "darwin" {
+		if err == nil {
+			t.Fatal("Speaker accepted on a system that cannot confine it")
+		}
+		return
+	}
+	if err != nil || !audible.Speaker {
+		t.Fatalf("Render = %+v, %v", audible, err)
+	}
+	if r, err := Compare(silent, audible); err != nil || r != Wider {
+		t.Fatalf("Compare = %s, %v, want Wider", r, err)
+	}
+}
+
 func FuzzObservations(f *testing.F) {
 	for _, s := range []string{`{"path":"/tmp/fixture","operation":"open","errno":"EACCES"}`, "\x1b[0m", "{", strings.Repeat("x", 8192)} {
 		f.Add(s)

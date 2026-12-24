@@ -149,6 +149,23 @@ func TestPolicyValidateCapsAndCleanPaths(t *testing.T) {
 	}
 }
 
+// Sound has no fallback: a worker that may play it is confined, or not started.
+func TestSpeakerNeedsConfinement(t *testing.T) {
+	const want = "ntconfine: Speaker requires enforced macOS confinement"
+	pol := Policy{ExecPaths: []string{"/bin/true"}, Speaker: true}
+	err := pol.Validate()
+	if runtime.GOOS == "darwin" && err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	if runtime.GOOS != "darwin" && (err == nil || err.Error() != want) {
+		t.Fatalf("Validate = %v, want %s", err, want)
+	}
+	pol.AllowUnsandboxed = true
+	if err := pol.Validate(); err == nil || err.Error() != want {
+		t.Fatalf("Validate with AllowUnsandboxed = %v, want %s", err, want)
+	}
+}
+
 func TestEncodeStageSpecRejectsOversize(t *testing.T) {
 	spec := StageSpec{WorkerPath: "/w", WorkerArgs: []string{strings.Repeat("a", MaxSpecBytes)}}
 	if _, err := EncodeStageSpec(spec); err == nil {

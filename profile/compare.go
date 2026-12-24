@@ -121,6 +121,7 @@ func Compare(baseline, candidate confine.Policy) (Relation, error) {
 	flag(baseline.AllowUnsandboxed, candidate.AllowUnsandboxed)
 	flag(baseline.GPU, candidate.GPU)
 	flag(baseline.Camera, candidate.Camera)
+	flag(baseline.Speaker, candidate.Speaker)
 	if runtime.GOOS == "linux" {
 		flag(baseline.AllowTruncate || baseline.GPU, candidate.AllowTruncate || candidate.GPU)
 		// The Linux stage filter denies connect(2) only when GPU is set without

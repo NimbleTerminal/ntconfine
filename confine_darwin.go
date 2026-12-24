@@ -259,6 +259,16 @@ func HelperPolicy(pol Policy) string {
 			w("(allow mach-lookup (global-name %s))", q(service))
 		}
 	}
+	if pol.Speaker {
+		// Playing, and nothing around it: the sound server, the service that
+		// lists audio components, and the component Core Audio loads into the
+		// process. They follow (deny mach-lookup) above, which they must.
+		// Without any one of them Core Audio finds no device, or crashes.
+		for _, service := range speakerServices {
+			w("(allow mach-lookup (global-name %s))", q(service))
+		}
+		w("(allow file-read* file-test-existence file-map-executable (subpath %s))", q(speakerComponent))
+	}
 	return b.String()
 }
 
@@ -270,6 +280,16 @@ var cameraServices = [...]string{
 	"com.apple.cmio.registerassistantservice",
 	"com.apple.cmio.registerassistantservice.system-extensions",
 }
+
+// What a worker needs to play sound through Core Audio. The sound server also
+// serves microphones; macOS asks it who may record, and a worker with these
+// rules may not.
+var speakerServices = [...]string{
+	"com.apple.audio.audiohald",
+	"com.apple.audio.AudioComponentRegistrar",
+}
+
+const speakerComponent = "/System/Library/Components/CoreAudio.component"
 
 // What a worker needs for GPU computation on Apple silicon. Verified on
 // macOS 27 by TestDarwinGPU: with either rule removed, Metal cannot create a

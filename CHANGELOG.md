@@ -26,6 +26,13 @@ separately (`pkg/confine/vX.Y.Z`, `profile/vX.Y.Z`), and the Rust crate
 
 ## Unreleased
 
+### Added
+
+- **`Policy.Speaker`**: sound output for a macOS worker, through Core Audio. It adds two
+  Mach services and one system component to the profile, and requires enforced confinement:
+  it is refused on other systems and with `AllowUnsandboxed`. The profile package reads and
+  compares it. Not in the Rust client.
+
 ### Fixed
 
 - **`pkg/confine` builds under TinyGo's `js/wasm` target (`-target=wasm`).** TinyGo omits
